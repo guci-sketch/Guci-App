@@ -1,5 +1,6 @@
 import React, { Suspense, lazy } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { MotionConfig } from "framer-motion";
 import { AuthProvider, useAuth } from "@/app/providers/AuthContext";
 
 const AdminDashboard = lazy(() =>
@@ -11,14 +12,11 @@ const ExecutorHome = lazy(() =>
 const LoginForm = lazy(() =>
     import("@/widgets/auth/LoginForm").then(m => ({ default: m.LoginPage }))
 );
+const ResetPasswordPage = lazy(() =>
+    import("@/pages/auth/ResetPasswordPage").then(m => ({ default: m.ResetPasswordPage }))
+);
 const SignupPage = lazy(() =>
     import("@/pages/auth/SignupPage").then(m => ({ default: m.SignupPage }))
-);
-const QuotationFormPage = lazy(() =>
-    import("@/pages/quotation/QuotationFormPage").then(m => ({ default: m.QuotationFormPage }))
-);
-const QuotationEditPage = lazy(() =>
-    import("@/pages/quotation/QuotationEditPage").then(m => ({ default: m.QuotationEditPage }))
 );
 
 const PageLoader = () => (
@@ -28,35 +26,29 @@ const PageLoader = () => (
 );
 
 const Shell = () => {
-    const { user, status } = useAuth();
+    const { user, status, logout } = useAuth();
 
     if (status === 'checking') {
         return <PageLoader />;
     }
 
     if (status === 'unauthenticated' || !user) {
-        return <LoginForm />;
+        return <Navigate to="/login" replace />;
     }
 
-    const role = user.role;
-    if (role === 'TEKNISI_LAPANGAN') {
+    if (user.role === 'TEKNISI_LAPANGAN') {
         return <ExecutorHome />;
     }
-    return <AdminDashboard />;
-};
-
-const ProtectedPage = ({ children, disallowRoles = [] }: { children: React.ReactNode; disallowRoles?: string[] }) => {
-    const { user, status } = useAuth();
-    if (status === 'checking') {
-        return <PageLoader />;
-    }
-    if (status === 'unauthenticated' || !user) {
-        return <LoginForm />;
-    }
-    if (user.role === 'MASTER_SUPER_ADMIN' || disallowRoles.includes(user.role)) {
-        return <Navigate to="/" replace />;
-    }
-    return <div className="min-h-screen bg-[var(--bg-primary)] p-4 sm:p-6">{children}</div>;
+    if (user.role === 'ADMIN') return <AdminDashboard />;
+    return (
+        <main className="min-h-screen flex items-center justify-center p-6 bg-[var(--bg-primary)] text-[var(--text-primary)]">
+            <section className="max-w-sm space-y-4" role="alert">
+                <h1 className="text-xl font-semibold">Akses tidak tersedia</h1>
+                <p>Fieldwork hanya mendukung Admin Operasional dan Teknisi Lapangan. Gunakan aplikasi ERP untuk peran lainnya.</p>
+                <button className="rounded-lg px-4 py-2 bg-[#1A5C38] text-white" onClick={() => void logout().catch(() => undefined)}>Keluar akun</button>
+            </section>
+        </main>
+    );
 };
 
 const AuthRoute = ({ component: Component }: { component: React.ComponentType }) => {
@@ -72,19 +64,20 @@ const AuthRoute = ({ component: Component }: { component: React.ComponentType })
 
 export function App() {
     return (
-        <BrowserRouter>
-            <AuthProvider>
-                <Suspense fallback={<PageLoader />}>
-                    <Routes>
-                        <Route path="/login" element={<AuthRoute component={LoginForm} />} />
-                        <Route path="/signup" element={<AuthRoute component={SignupPage} />} />
-                        <Route path="/quotations/new" element={<ProtectedPage disallowRoles={['SUPERADMIN', 'TEKNISI_LAPANGAN', 'INVENTORY']}><QuotationFormPage /></ProtectedPage>} />
-                        <Route path="/quotations/:id/edit" element={<ProtectedPage disallowRoles={['TEKNISI_LAPANGAN', 'INVENTORY']}><QuotationEditPage /></ProtectedPage>} />
-                        <Route path="/*" element={<Shell />} />
-                    </Routes>
-                </Suspense>
-            </AuthProvider>
-        </BrowserRouter>
+        <MotionConfig reducedMotion="user">
+            <BrowserRouter>
+                <AuthProvider>
+                    <Suspense fallback={<PageLoader />}>
+                        <Routes>
+                            <Route path="/reset-password" element={<ResetPasswordPage />} />
+                            <Route path="/login" element={<AuthRoute component={LoginForm} />} />
+                            <Route path="/signup" element={<AuthRoute component={SignupPage} />} />
+                            <Route path="/*" element={<Shell />} />
+                        </Routes>
+                    </Suspense>
+                </AuthProvider>
+            </BrowserRouter>
+        </MotionConfig>
     );
 }
 

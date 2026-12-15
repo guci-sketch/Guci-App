@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
+import { motion } from 'framer-motion';
 import { DocumentationPhoto } from '@/entities/types';
 import { X, MapPin, Calendar, User, ShieldCheck, AlertTriangle, Download, Loader2 } from 'lucide-react';
 import { formatWIBDate } from '@/shared/utils/watermark';
 import { fetchAuthedBlobUrl } from '@/shared/api/client';
+import { MODAL_BACKDROP_VARIANTS, MODAL_PANEL_VARIANTS } from '@/shared/lib/motion';
 import { AuthedImage } from './AuthedImage';
 
 interface PhotoViewerModalProps {
@@ -32,11 +34,19 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({ photo, onClo
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-3 sm:p-6 "
+    <motion.div
+      variants={MODAL_BACKDROP_VARIANTS}
+      initial="initial"
+      animate="animate"
+      exit="exit"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-3 sm:p-6"
       onClick={onClose}
     >
-      <div
+      <motion.div
+        variants={MODAL_PANEL_VARIANTS}
+        initial="initial"
+        animate="animate"
+        exit="exit"
         className="relative flex flex-col max-h-[92vh] w-full max-w-4xl bg-[var(--accent)] border border-slate-700 rounded-xl overflow-hidden shadow-2xl text-slate-100"
         onClick={e => e.stopPropagation()}
       >
@@ -80,7 +90,7 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({ photo, onClo
             <div className="flex items-start gap-2 bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/50">
               <Calendar size={16} className="text-[var(--text-muted)] shrink-0 mt-0.5" />
               <div>
-                <span className="block text-[var(--text-muted)] text-[11px] font-medium">WAKTU SERVER (WIB)</span>
+                <span className="block text-[var(--text-muted)] text-[11px] font-medium">WAKTU TERCATAT (WIB)</span>
                 <span className="font-semibold text-slate-200">{dateStr}</span>
                 <span className="block font-mono text-[var(--text-muted)] text-xs">{timeStr}</span>
               </div>
@@ -119,11 +129,10 @@ export const PhotoViewerModal: React.FC<PhotoViewerModalProps> = ({ photo, onClo
           </div>
 
           <div className="mt-2.5 flex items-center justify-between text-[11px] text-[var(--text-muted)] pt-2 border-t border-slate-800/80">
-            <span>Bukti dan metadata disimpan terpisah di server (PRD Section 15, 51) — watermark ini bukan satu-satunya sumber kebenaran.</span>
-            <span className="font-mono text-emerald-400/90 font-semibold">SERVER-VERIFIED</span>
+            <span>Waktu dan lokasi ditampilkan sesuai data yang tercatat pada foto.</span>
           </div>
         </div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   );
 };

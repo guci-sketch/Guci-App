@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
+import { controlAlert, type WarrantyAlertLevel } from "./controlSchedule";
+import { addCalendarMonths, eligibleWarrantyProjects, eligibleWarrantyQuotations, validCalendarDate, type WarrantyProject } from "./monitoringData";
 import { useDebouncedValue } from '@/shared/hooks/useDebouncedValue';
 import { Pagination } from '@/shared/ui/Pagination';
 import {
@@ -12,11 +14,12 @@ import { warrantyToTotalMonths, formatWarrantyDurationText } from '@/shared/lib/
 import { PageHeader } from '@/shared/ui/PageHeader';
 import type { Quotation } from '@/entities/types';
 
-export type WarrantyAlertLevel = "overdue" | "expiring" | "safe";
+export type { WarrantyAlertLevel } from "./controlSchedule";
 const KONTROL_PAGE_SIZE = 10;
 
 interface KontrolRow {
     id: string;
+    source: "quotation" | "project";
     noSurat: string;
     nama: string;
     telp: string;
@@ -33,81 +36,17 @@ interface KontrolRow {
     lastHandledNote?: string;
 }
 
-const FALLBACK_KONTROL: KontrolRow[] = [
-    {
-        id: "1",
-        noSurat: "GP/AR/PH/2023/10/0012",
-        nama: "Ibu Lince Susanty",
-        telp: "0811-9922-781",
-        alamat: "Metland Puri, Blok F4 No. 28B, Tangerang",
-        startDate: "2023-10-15",
-        expiry: "2026-10-15",
-        nextControlDate: "2026-10-15",
-        daysToExpiry: -8,
-        daysToControl: -8,
-        garansiLabel: "Selama 3 (Tiga) tahun",
-        nextControlLabel: "Terlewat 8 Hari (Wajib Tindak Lanjut)",
-        alertLevel: "overdue",
-        status: "Terlewat / Habis",
-    },
-    {
-        id: "2",
-        noSurat: "GP/AR/PH/2024/11/0018",
-        nama: "Bapak Heri Mukti",
-        telp: "0811-116-860",
-        alamat: "Citra Fine Homes L05 No. 12, Jakarta Barat",
-        startDate: "2024-11-10",
-        expiry: "2026-11-10",
-        nextControlDate: "2026-11-02",
-        daysToExpiry: 18,
-        daysToControl: 10,
-        garansiLabel: "Selama 2 (Dua) tahun",
-        nextControlLabel: "Kontrol Berkala IV (10 Hari Lagi)",
-        alertLevel: "expiring",
-        status: "Akan Habis / Segera Kontrol",
-    },
-    {
-        id: "3",
-        noSurat: "GP/AR/PH/2026/01/0005",
-        nama: "PT Oreka Solusi Kreatif",
-        telp: "0817-0795-959",
-        alamat: "Jl. RC. Veteran Raya No. 9, Bintaro, Jakarta Selatan",
-        startDate: "2026-01-05",
-        expiry: "2031-01-05",
-        nextControlDate: "2027-01-05",
-        daysToExpiry: 1535,
-        daysToControl: 74,
-        garansiLabel: "Selama 5 (Lima) tahun",
-        nextControlLabel: "Pengontrolan II (Terjadwal Aman)",
-        alertLevel: "safe",
-        status: "Garansi & Kontrol Aman",
-    },
-    {
-        id: "4",
-        noSurat: "GP/AR/PH/2026/01/0022",
-        nama: "PT Bank Victoria International Tbk",
-        telp: "0811-9988-776",
-        alamat: "Jl. RS. Fatmawati Raya No. 39, Cilandak, Jakarta Selatan",
-        startDate: "2026-04-28",
-        expiry: "2029-04-28",
-        nextControlDate: "2026-10-28",
-        daysToExpiry: 918,
-        daysToControl: 5,
-        garansiLabel: "Selama 3 (Tiga) tahun",
-        nextControlLabel: "Pengontrolan III (5 Hari Lagi)",
-        alertLevel: "expiring",
-        status: "Akan Habis / Segera Kontrol",
-    },
-];
-
 export function KontrolRayapPage() {
     const { user, activeCompanyId } = useAuthStore();
     const companyId = (user?.role === "MASTER_SUPER_ADMIN" || user?.role === "SUPERADMIN")
         ? (activeCompanyId || user?.companyId)
         : user?.companyId;
 
-    const [rows, setRows] = useState<KontrolRow[]>(FALLBACK_KONTROL);
+    const requestVersion = useRef(0);
+    const [rows, setRows] = useState<KontrolRow[]>([]);
     const [loading, setLoading] = useState(false);
+    const [loadError, setLoadError] = useState("");
+    const [handlerError, setHandlerError] = useState("");
     const [searchQ, setSearchQ] = useState("");
     const [page, setPage] = useState(1);
     const debouncedSearch = useDebouncedValue(searchQ, 300);
@@ -118,49 +57,74 @@ export function KontrolRayapPage() {
     const [savingHandler, setSavingHandler] = useState(false);
 
     const load = async () => {
-        if (!companyId) return;
+        const currentRequest = ++requestVersion.current;
+        if (!companyId) { setRows([]); setLoading(false); setLoadError("Perusahaan belum dipilih."); return; }
         setLoading(true);
+        setLoadError("");
         try {
-            const quos = await getQuotations({ companyId, kategori: "AR" });
-            const activeAr = quos.filter(q => q.status === "approved" || q.status === "deal" || q.status === "sent_to_client");
-            if (activeAr.length > 0) {
+            const quos = await getQuotations({ companyId });
+            // Explicit pagination prevents a silently incomplete monitor at the API row limit.
+            const projects: WarrantyProject[] = [];
+            const records: { payload: unknown; created_at: string }[] = [];
+            const PAGE_SIZE = 1000;
+            const MAX_PAGES = 10;
+            for (let page = 0; page < MAX_PAGES; page++) {
+                const { data, error } = await supabase.from("projects")
+                    .select("id, quotation_id, client_name, project_name, address, service_type, warranty_months, work_date, created_at, work_reports(status)")
+                    .eq("company_id", companyId)
+                    .order("created_at", { ascending: false }).order("id", { ascending: false })
+                    .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
+                if (error) throw error;
+                projects.push(...((data || []) as WarrantyProject[]));
+                if ((data || []).length < PAGE_SIZE) break;
+                if (page === MAX_PAGES - 1) throw new Error("Project monitoring limit exceeded");
+            }
+            for (let page = 0; page < MAX_PAGES; page++) {
+                const { data, error } = await supabase.from("customer_checklists")
+                    .select("payload, created_at").eq("company_id", companyId)
+                    .order("created_at", { ascending: false }).order("id", { ascending: false })
+                    .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
+                if (error) throw error;
+                records.push(...(data || []));
+                if ((data || []).length < PAGE_SIZE) break;
+                if (page === MAX_PAGES - 1) throw new Error("Checklist monitoring limit exceeded");
+            }
+            const latestControl = new Map<string, { nextControlDate: string; note: string }>();
+            for (const record of records || []) {
+                const p = record.payload as Record<string, unknown> | null;
+                const key = p?.projectId ? `project:${String(p.projectId)}` : p?.quotationId ? `quotation:${String(p.quotationId)}` : "";
+                const next = String(p?.nextControlDate || "");
+                if (key && validCalendarDate(next) && !latestControl.has(key)) latestControl.set(key, { nextControlDate: next, note: String(p?.note || "") });
+            }
+            const eligibleQuotes = eligibleWarrantyQuotations(quos);
+            {
                 const nowMs = Date.now();
-                const mapped: KontrolRow[] = activeAr.map((q: Quotation) => {
+                const mapped: KontrolRow[] = eligibleQuotes.map((q: Quotation) => {
                     const gUnit = q.garansiUnit ?? "tahun";
-                    const gNilai = q.garansiNilai ?? q.garansiTahun ?? 3;
-                    const totalMonths = warrantyToTotalMonths(gNilai, gUnit) || 36;
-                    const start = new Date(q.dealAt ?? q.approvedAt ?? q.tanggal);
-                    const exp = new Date(start);
-                    exp.setMonth(exp.getMonth() + totalMonths);
-
-                    const nextCtrl = new Date(start);
-                    nextCtrl.setMonth(nextCtrl.getMonth() + 6);
+                    const gNilai = q.garansiNilai ?? q.garansiTahun ?? 0;
+                    const totalMonths = warrantyToTotalMonths(gNilai, gUnit);
+                    const start = new Date(q.dealAt!);
+                    const exp = addCalendarMonths(start, totalMonths);
+                    const nextCtrl = addCalendarMonths(start, 6);
+                    const savedControl = latestControl.get(`quotation:${q.id}`);
+                    if (savedControl) {
+                        const [year, month, day] = savedControl.nextControlDate.split("-").map(Number);
+                        nextCtrl.setHours(12, 0, 0, 0);
+                        nextCtrl.setFullYear(year, month - 1, day);
+                    }
 
                     const daysToExpiry = Math.ceil((exp.getTime() - nowMs) / 86400000);
                     const daysToControl = Math.ceil((nextCtrl.getTime() - nowMs) / 86400000);
 
-                    let alertLevel: WarrantyAlertLevel = "safe";
-                    let status: KontrolRow["status"] = "Garansi & Kontrol Aman";
-                    let nextControlLabel = `Kontrol Berikutnya (${daysToControl} hari lagi)`;
-
-                    if (daysToExpiry < 0 || daysToControl < 0) {
-                        alertLevel = "overdue";
-                        status = "Terlewat / Habis";
-                        const lateDays = Math.abs(Math.min(daysToExpiry, daysToControl));
-                        nextControlLabel = `Terlewat ${lateDays} Hari (Wajib Tindak Lanjut)`;
-                    } else if (daysToExpiry <= 60 || daysToControl <= 14) {
-                        alertLevel = "expiring";
-                        status = "Akan Habis / Segera Kontrol";
-                        nextControlLabel = daysToControl <= 14
-                            ? `Jadwal Kontrol ${daysToControl} Hari Lagi`
-                            : `Garansi Habis ${daysToExpiry} Hari Lagi`;
-                    }
+                    const { alertLevel, status, nextControlLabel: calculatedLabel } = controlAlert(daysToExpiry, daysToControl);
+                    const nextControlLabel = savedControl ? calculatedLabel : `Estimasi: ${calculatedLabel}`;
 
                     return {
                         id: q.id,
+                        source: "quotation",
                         noSurat: q.noSurat.replace(/-DRF\//g, "/").replace(/-APR\//g, "/"),
                         nama: q.kepadaNama,
-                        telp: q.kepadaWa ?? "0817-0795-959",
+                        telp: q.kepadaWa ?? "",
                         alamat: q.lokasiPekerjaan ?? (q.kepadaAlamatLines ?? []).join(", "),
                         startDate: start.toISOString().slice(0, 10),
                         expiry: exp.toISOString().slice(0, 10),
@@ -171,19 +135,51 @@ export function KontrolRayapPage() {
                         nextControlLabel,
                         alertLevel,
                         status,
+                        lastHandledNote: savedControl?.note,
                     };
                 });
-                setRows([...mapped, ...FALLBACK_KONTROL.filter(f => !mapped.some(m => m.nama === f.nama))]);
+                const projectRows: KontrolRow[] = eligibleWarrantyProjects(
+                    (projects || []) as WarrantyProject[], new Set(eligibleQuotes.map(q => q.id)),
+                ).map(p => {
+                    const start = new Date(p.work_date || p.created_at!);
+                    const exp = addCalendarMonths(start, Number(p.warranty_months));
+                    const nextCtrl = addCalendarMonths(start, 6);
+                    const savedControl = latestControl.get(`project:${p.id}`);
+                    if (savedControl) {
+                        const [year, month, day] = savedControl.nextControlDate.split("-").map(Number);
+                        nextCtrl.setHours(12, 0, 0, 0);
+                        nextCtrl.setFullYear(year, month - 1, day);
+                    }
+                    const daysToExpiry = Math.ceil((exp.getTime() - nowMs) / 86400000);
+                    const daysToControl = Math.ceil((nextCtrl.getTime() - nowMs) / 86400000);
+                    const { alertLevel, status, nextControlLabel: label } = controlAlert(daysToExpiry, daysToControl);
+                    return {
+                        id: p.id, source: "project", noSurat: `LKP-${p.id.slice(0, 6).toUpperCase()}`,
+                        nama: (p.client_name || p.project_name || "").trim(), telp: "", alamat: p.address || "",
+                        startDate: start.toISOString().slice(0, 10), expiry: exp.toISOString().slice(0, 10),
+                        nextControlDate: nextCtrl.toISOString().slice(0, 10), daysToExpiry, daysToControl,
+                        garansiLabel: formatWarrantyDurationText(Number(p.warranty_months), "bulan"),
+                        nextControlLabel: savedControl ? label : `Estimasi: ${label}`,
+                        alertLevel, status, lastHandledNote: savedControl?.note,
+                    };
+                });
+                if (currentRequest === requestVersion.current) setRows([...mapped, ...projectRows]);
             }
         } catch {
-            // Gunakan fallback apabila offline
+            if (currentRequest === requestVersion.current) {
+                setRows([]);
+                setLoadError("Data garansi dan kontrol tidak dapat dimuat. Periksa koneksi atau akses, lalu segarkan.");
+            }
         } finally {
-            setLoading(false);
+            if (currentRequest === requestVersion.current) setLoading(false);
         }
     };
 
     useEffect(() => {
+        setRows([]);
+        setHandlerTarget(null);
         load();
+        return () => { requestVersion.current++; };
     }, [companyId]);
 
     const { statsOverdue, statsExpiring, statsSafe } = useMemo(() => ({
@@ -207,23 +203,29 @@ export function KontrolRayapPage() {
     useEffect(() => { if (page > totalPages) setPage(totalPages); }, [page, totalPages]);
 
     const openHandlerModal = (row: KontrolRow) => {
-        const next6Mo = new Date();
-        next6Mo.setMonth(next6Mo.getMonth() + 6);
+        const next6Mo = addCalendarMonths(new Date(), 6);
+        setHandlerError("");
         setHandlerTarget(row);
         setNextDateInput(next6Mo.toISOString().slice(0, 10));
-        setHandlerNote(`Kontrol berkala telah dijadwalkan / diselesaikan untuk ${row.nama}`);
+        setHandlerNote(`Tindak lanjut kontrol untuk ${row.nama}`);
     };
 
     const handleResolveControl = async () => {
         if (!handlerTarget) return;
+        if (!companyId || !validCalendarDate(nextDateInput) || !handlerNote.trim()) {
+            setHandlerError("Tanggal kontrol yang valid dan catatan wajib diisi.");
+            return;
+        }
+        setHandlerError("");
         setSavingHandler(true);
         try {
             if (companyId) {
-                await supabase.from("customer_checklists").upsert({
+                const { error } = await supabase.from("customer_checklists").upsert({
                     id: `ctrl_${handlerTarget.id}_${Date.now()}`,
                     company_id: companyId,
                     payload: {
-                        customerId: handlerTarget.id,
+                        customerId: handlerTarget.nama.trim().toLowerCase().replace(/\s+/g, "_"),
+                        ...(handlerTarget.source === "quotation" ? { quotationId: handlerTarget.id } : { projectId: handlerTarget.id }),
                         customerName: handlerTarget.nama,
                         noSurat: handlerTarget.noSurat,
                         nextControlDate: nextDateInput,
@@ -232,25 +234,15 @@ export function KontrolRayapPage() {
                         handledAt: new Date().toISOString(),
                     },
                 });
+                if (error) throw error;
             }
-            const nextDt = new Date(nextDateInput);
+            const nextDt = new Date(`${nextDateInput}T12:00:00`);
             const daysCtrl = Math.ceil((nextDt.getTime() - Date.now()) / 86400000);
-            setRows(prev =>
-                prev.map(r =>
-                    r.id === handlerTarget.id
-                        ? {
-                              ...r,
-                              nextControlDate: nextDateInput,
-                              daysToControl: daysCtrl,
-                              alertLevel: daysCtrl < 0 ? "overdue" : daysCtrl <= 14 ? "expiring" : "safe",
-                              status: daysCtrl < 0 ? "Terlewat / Habis" : daysCtrl <= 14 ? "Akan Habis / Segera Kontrol" : "Garansi & Kontrol Aman",
-                              nextControlLabel: `Terjadwal Ulang (${nextDateInput})`,
-                              lastHandledNote: handlerNote,
-                          }
-                        : r
-                )
-            );
+            const updatedAlert = controlAlert(handlerTarget.daysToExpiry, daysCtrl);
+            setRows(prev => prev.map(r => r.id === handlerTarget.id && r.source === handlerTarget.source ? { ...r, nextControlDate: nextDateInput, daysToControl: daysCtrl, ...updatedAlert, lastHandledNote: handlerNote } : r));
             setHandlerTarget(null);
+        } catch {
+            setHandlerError("Gagal menyimpan tindak lanjut. Periksa koneksi dan coba lagi.");
         } finally {
             setSavingHandler(false);
         }
@@ -259,7 +251,7 @@ export function KontrolRayapPage() {
     return (
         <div className="space-y-4">
             <PageHeader
-                title="Monitoring Garansi & Color-Code Jadwal Kontrol"
+                title="Garansi dan Jadwal Kontrol"
                 subtitle="Indikator warna otomatis: Merah (Terlewat / Habis), Kuning (Akan Habis / Segera Kontrol), dan Hijau (Aman), lengkap dengan tombol Handler Tindak Lanjut."
                 icon={<ShieldCheck size={18} />}
                 actions={
@@ -272,6 +264,7 @@ export function KontrolRayapPage() {
                 }
             />
 
+            {loadError && <p role="alert" className="p-3 rounded-xl bg-red-50 text-red-700 text-sm">{loadError}</p>}
             {/* Banner Peringatan & Handler Terinformasi */}
             {(statsOverdue > 0 || statsExpiring > 0) && (
                 <div className="p-4 rounded-2xl border border-red-200 bg-gradient-to-r from-red-50 via-amber-50/70 to-white flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
@@ -281,11 +274,11 @@ export function KontrolRayapPage() {
                         </div>
                         <div>
                             <h3 className="text-xs sm:text-sm font-bold text-slate-900">
-                                Peringatan Kontrol & Garansi Pelanggan!
+                                Kontrol dan Garansi Perlu Ditinjau
                             </h3>
                             <p className="text-xs text-slate-700 mt-0.5">
-                                Terdapat <strong className="text-red-700">{statsOverdue} pelanggan TERLEWAT jadwal kontrol / garansi habis (Merah)</strong> dan{" "}
-                                <strong className="text-amber-800">{statsExpiring} pelanggan AKAN HABIS / jatuh tempo dekat (Kuning)</strong>. Klik tombol <strong>&ldquo;Tindak Lanjut&rdquo;</strong> pada baris terkait.
+                                Terdapat <strong className="text-red-700">{statsOverdue} pelanggan melewati jadwal kontrol atau masa garansi</strong> dan{" "}
+                                <strong className="text-amber-800">{statsExpiring} pelanggan mendekati jadwal kontrol atau akhir garansi</strong>. Klik tombol <strong>&ldquo;Tindak Lanjut&rdquo;</strong> pada baris terkait.
                             </p>
                         </div>
                     </div>
@@ -319,7 +312,7 @@ export function KontrolRayapPage() {
                 >
                     <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] block">Semua Kontrak</span>
                     <div className="text-xl font-bold font-mono text-[var(--text-primary)] mt-0.5">{rows.length}</div>
-                    <span className="text-[10px] text-[var(--text-secondary)]">Total pelanggan garansi</span>
+                    <span className="text-[10px] text-[var(--text-secondary)]">Total kontrak / proyek bergaransi</span>
                 </button>
 
                 <button
@@ -415,10 +408,10 @@ export function KontrolRayapPage() {
                                 const waNumber = row.telp.replace(/^0/, "62").replace(/\D/g, "");
                                 const waText = encodeURIComponent(
                                     row.alertLevel === "overdue"
-                                        ? `Halo Bapak/Ibu ${row.nama},\n\nKami dari PT Guci Emas Pratama menginformasikan bahwa jadwal kontrol / masa garansi Anti Rayap (${row.noSurat}) di ${row.alamat} telah melewati tanggal terjadwal. Kami siap menjadwalkan kunjungan pemeriksaan minggu ini. Mohon konfirmasi hari yang sesuai.`
+                                        ? `Halo Bapak/Ibu ${row.nama},\n\nKami dari PT Guci Emas Pratama menginformasikan bahwa jadwal kontrol / masa garansi layanan (${row.noSurat}) di ${row.alamat} telah melewati tanggal terjadwal. Kami siap menjadwalkan kunjungan pemeriksaan minggu ini. Mohon konfirmasi hari yang sesuai.`
                                         : row.alertLevel === "expiring"
-                                        ? `Halo Bapak/Ibu ${row.nama},\n\nPengingat jadwal pengontrolan berkala / masa akhir garansi Anti Rayap (${row.noSurat}) di ${row.alamat} pada tanggal ${row.nextControlDate}. Mohon konfirmasi jadwal kunjungan tim kami.`
-                                        : `Halo Bapak/Ibu ${row.nama},\n\nKami dari PT Guci Emas Pratama menginformasikan jadwal ${row.nextControlLabel} untuk perlindungan Anti Rayap (${row.noSurat}) di ${row.alamat}.`
+                                        ? `Halo Bapak/Ibu ${row.nama},\n\nPengingat jadwal pengontrolan berkala / masa akhir garansi layanan (${row.noSurat}) di ${row.alamat} pada tanggal ${row.nextControlDate}. Mohon konfirmasi jadwal kunjungan tim kami.`
+                                        : `Halo Bapak/Ibu ${row.nama},\n\nKami dari PT Guci Emas Pratama menginformasikan jadwal ${row.nextControlLabel} untuk perlindungan layanan (${row.noSurat}) di ${row.alamat}.`
                                 );
 
                                 const rowColorCls =
@@ -436,7 +429,7 @@ export function KontrolRayapPage() {
                                         : "bg-emerald-100 text-emerald-800 border border-emerald-300";
 
                                 return (
-                                    <tr key={row.id} className={`transition-colors ${rowColorCls}`}>
+                                    <tr key={`${row.source}:${row.id}`} className={`transition-colors ${rowColorCls}`}>
                                         <td className="py-3 px-3.5 whitespace-nowrap">
                                             <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold mb-1 ${badgeCls}`}>
                                                 {row.alertLevel === "overdue" ? "MERAH • TERLEWAT" : row.alertLevel === "expiring" ? "KUNING • AKAN HABIS" : "HIJAU • AMAN"}
@@ -520,7 +513,7 @@ export function KontrolRayapPage() {
                         <div className="flex items-center justify-between">
                             <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2">
                                 <CalendarCheck size={17} className="text-[var(--accent)]" />
-                                Handler Tindak Lanjut Garansi & Kontrol
+                                Tindak Lanjut Garansi dan Kontrol
                             </h3>
                             <button onClick={() => setHandlerTarget(null)} className="text-slate-400 hover:text-slate-600">
                                 <X size={16} />
@@ -533,10 +526,11 @@ export function KontrolRayapPage() {
                             <div>Status Saat Ini: <strong>{handlerTarget.status}</strong></div>
                         </div>
 
+                        {handlerError && <p role="alert" className="text-red-700 text-xs">{handlerError}</p>}
                         <div className="space-y-3 text-xs">
                             <div>
                                 <label className="block font-bold text-[var(--text-secondary)] mb-1">
-                                    Jadwal Kontrol Berikutnya (Setelah Ditindaklanjuti) *
+                                    Jadwal Kontrol Berikutnya *
                                 </label>
                                 <input
                                     type="date"
@@ -554,7 +548,7 @@ export function KontrolRayapPage() {
                                     value={handlerNote}
                                     onChange={e => setHandlerNote(e.target.value)}
                                     className="w-full px-3 py-2 border border-[var(--border-subtle)] rounded-xl"
-                                    placeholder="Contoh: Sudah dihubungi & dijadwalkan kunjungan teknisi / Kontrol selesai dilaksanakan..."
+                                    placeholder="Contoh: Pelanggan telah dihubungi dan kunjungan dijadwalkan."
                                 />
                             </div>
                         </div>

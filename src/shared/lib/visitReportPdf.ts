@@ -313,18 +313,18 @@ export function findingsFromReport(report: WorkReport): VisitFinding[] {
 
     const penanganan = t
         ? `${humanize(t.applicationMethod)}${t.chemicalName ? ` (${t.chemicalName}${t.dosage ? `, ${t.dosage}` : ''})` : ''}`
-        : isTermite ? 'Drilling / Injeksi & Monitoring Rayap' : '-';
+        : 'Metode belum tercatat';
 
     if (isTermite) {
         const pts = t?.drillingPointsCount && t.drillingPointsCount > 0 ? t.drillingPointsCount : '-';
-        const loc = t?.areaPlafon || report.focusTarget || 'Pondasi, Kusen & Plafon Bangunan';
+        const loc = t?.areaPlafon || 'Lokasi perlakuan belum tercatat';
         return [
             {
-                hama: report.targetFocus?.length ? report.targetFocus.join(', ') : 'Rayap Tanah & Kayu (Termite)',
+                hama: report.targetFocus?.length ? report.targetFocus.join(', ') : report.focusTarget || 'Target belum tercatat',
                 quantity: pts,
                 penanganan,
                 lokasi: loc,
-                notes: parsed.cleanNotes || report.notes || 'Telah dilakukan aplikasi barier termitisida & pemeriksaan struktur kayu/pondasi',
+                notes: parsed.cleanNotes || report.notes || 'Belum ada catatan hasil.',
             },
         ];
     }
@@ -337,7 +337,19 @@ export function findingsFromReport(report: WorkReport): VisitFinding[] {
 
 export function visitReportFromWorkReport(
     report: WorkReport,
-    o: { letterhead?: Letterhead; createdBy: string; photos?: VisitReportData['photos']; findings?: VisitFinding[]; saran?: string; idCustomer?: string; judul?: string; jenisPekerjaan?: string; tampilkanFooter?: boolean },
+    o: {
+        letterhead?: Letterhead;
+        createdBy: string;
+        photos?: VisitReportData['photos'];
+        findings?: VisitFinding[];
+        saran?: string;
+        idCustomer?: string;
+        judul?: string;
+        jenisPekerjaan?: string;
+        tampilkanFooter?: boolean;
+        petugasSignature?: string;
+        customerSignature?: string;
+    },
 ): VisitReportData {
     const t = report.treatmentRecord;
     const reportMode = resolveReportCategoryMode(report.serviceType);
@@ -354,8 +366,8 @@ export function visitReportFromWorkReport(
 
     const termiteParts: string[] = [];
     if (t?.drillingPointsCount) termiteParts.push(`Titik Bor/Injeksi: ${t.drillingPointsCount} titik`);
-    if (t?.treatmentAreaSqm || report.buildingAreaSqm) {
-        termiteParts.push(`Luas Area Perlakuan: ${t?.treatmentAreaSqm ?? report.buildingAreaSqm} m²`);
+    if (t?.treatmentAreaSqm != null) {
+        termiteParts.push(`Luas Area Perlakuan: ${t.treatmentAreaSqm} m²`);
     }
     const termiteTechnicalSummary = termiteParts.length > 0 ? termiteParts.join(' | ') : undefined;
     const warrantyStatusLabel = isTermite
@@ -363,6 +375,11 @@ export function visitReportFromWorkReport(
             ? `Bergaransi (${report.warrantyMonths} Bulan)`
             : 'Perlakuan Anti Rayap Terjadwal'
         : undefined;
+
+    const teamNames = Array.isArray(report.teamMembers) && report.teamMembers.length > 0
+        ? Array.from(new Set(report.teamMembers.map(m => m.name?.trim()).filter(Boolean)))
+        : [];
+    const petugasLabel = [...new Set([report.executorName, ...teamNames].filter(Boolean))].join(', ');
 
     return {
         letterhead: o.letterhead,
@@ -375,7 +392,7 @@ export function visitReportFromWorkReport(
         alamat: report.projectAddress,
         tanggal: new Date(report.checkInAt ?? report.createdAt),
         waktuKerja,
-        petugas: report.executorName,
+        petugas: petugasLabel,
         jenisPekerjaan: o.jenisPekerjaan ?? (isTermite ? 'Injeksi / Monitoring Anti Rayap' : humanize(report.serviceType) === 'General Pest Control' ? 'Treatment Pest Control' : humanize(report.serviceType)),
         chemicalSummary,
         termiteTechnicalSummary,
@@ -383,9 +400,9 @@ export function visitReportFromWorkReport(
         findings: o.findings ?? findingsFromReport(report),
         catatan: [parsed.cleanNotes || report.notes, t?.safetyNotes && `Catatan keselamatan: ${t.safetyNotes}`].filter(Boolean).join('\n'),
         saran: o.saran,
-        petugasSignature: (report as any).technicianSignature ?? undefined,
+        petugasSignature: o.petugasSignature ?? report.technicianSignature ?? undefined,
         customerNama: report.customerName ?? undefined,
-        customerSignature: report.customerSignature ?? undefined,
+        customerSignature: o.customerSignature ?? report.customerSignature ?? undefined,
         photos: o.photos ?? [],
         createdBy: o.createdBy,
     };

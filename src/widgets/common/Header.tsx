@@ -13,6 +13,7 @@ import {
   Sun,
   Moon,
   Monitor,
+  HelpCircle,
 } from 'lucide-react';
 import { ChangePasswordModal } from '../auth/ChangePasswordModal';
 import { RoleGuidebookModal } from './RoleGuidebookModal';
@@ -42,6 +43,7 @@ interface HeaderProps {
   modules?: QuickJumpModuleItem[];
   activeModuleId?: string;
   onSelectModule?: (id: string) => void;
+  onOpenAppGuide?: () => void;
 }
 
 const ROLE_BADGE_LABELS: Record<string, string> = {
@@ -68,6 +70,7 @@ export const Header: React.FC<HeaderProps> = ({
   modules = [],
   activeModuleId,
   onSelectModule,
+  onOpenAppGuide,
 }) => {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [showGuidebook, setShowGuidebook] = useState(false);
@@ -128,8 +131,8 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <>
       <header className="min-h-[60px] bg-[var(--bg-card)] border-b border-[var(--border-subtle)] text-[var(--text-primary)] sticky top-0 z-40 px-4 sm:px-7 flex items-center">
-        <div className="w-full max-w-[1510px] mx-auto flex items-center justify-between gap-3">
-          {/* Left: Hamburger + Title + Divider + Group Tag (Gaya Topbar RedesignFieldworkGuciMasLite) */}
+        <div className="w-full max-w-[1510px] mx-auto flex items-center justify-between gap-4">
+          {/* Left: Hamburger + Clean Page Title */}
           <div className="flex items-center gap-3 min-w-0">
             {!hideMobileMenu && (
               <button
@@ -148,8 +151,11 @@ export const Header: React.FC<HeaderProps> = ({
             </strong>
           </div>
 
-          {/* Right: Top Actions (Search, Theme, Refresh, Profile Avatar + Name + ChevronDown) */}
-          <div className="flex items-center gap-2 shrink-0 text-[var(--text-secondary)]">
+          {/* Right: Help Guide + Refresh + Profile Menu */}
+          <div
+            data-app-tour="header-actions"
+            className="flex items-center gap-2 shrink-0 text-[var(--text-secondary)]"
+          >
             {pendingCount > 0 && (
               <button
                 type="button"
@@ -162,34 +168,23 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
 
-            {/* Quick Search (Ctrl+K) */}
-            {!isMasterSuper && modules.length > 1 && onSelectModule && (
-              <button
-                type="button"
-                onClick={() => {
-                  setJumpQuery('');
-                  setShowQuickJump(true);
-                }}
-                aria-label="Cari halaman atau menu (Ctrl+K)"
-                className="hidden sm:flex items-center gap-2 px-3 h-9 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-primary)] hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium transition-colors cursor-pointer"
-              >
-                <Search size={14} className="text-[var(--text-muted)]" aria-hidden="true" />
-                <span>Cari menu...</span>
-                <kbd className="hidden lg:inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-muted)] bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded">
-                  Ctrl K
-                </kbd>
-              </button>
-            )}
-
-            {/* Theme Quick Toggle */}
+            {/* Accessible Help Icon: Panduan Aplikasi */}
             <button
               type="button"
-              onClick={cycleTheme}
-              aria-label={`Ubah tampilan tema (saat ini ${resolvedTheme === 'dark' ? 'Gelap' : 'Terang'})`}
-              title={`Tema: ${resolvedTheme === 'dark' ? 'Gelap' : 'Terang'}`}
-              className="w-9 h-9 rounded-[9px] hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors cursor-pointer"
+              data-testid="app-guide-trigger"
+              onClick={() => {
+                if (onOpenAppGuide) {
+                  onOpenAppGuide();
+                } else {
+                  setShowGuidebook(true);
+                }
+              }}
+              aria-label="Buka Panduan Aplikasi"
+              title="Panduan Aplikasi — Tur Interaktif"
+              className="h-9 px-2.5 sm:px-3 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--bg-primary)] hover:bg-[var(--bg-secondary)] text-[var(--text-primary)] inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer"
             >
-              {resolvedTheme === 'dark' ? <Moon size={17} /> : <Sun size={17} />}
+              <HelpCircle size={16} className="text-[var(--accent-text)] shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">Panduan</span>
             </button>
 
             {/* Refresh Button */}
@@ -198,7 +193,7 @@ export const Header: React.FC<HeaderProps> = ({
               onClick={handleRefreshClick}
               aria-label="Muat ulang data"
               title="Muat ulang data halaman ini"
-              className="w-9 h-9 rounded-[9px] hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors cursor-pointer border-r border-[var(--border-subtle)] pr-2 mr-1 rounded-r-none"
+              className="w-9 h-9 rounded-[9px] hover:bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors cursor-pointer"
             >
               <RefreshCw
                 size={16}
@@ -207,7 +202,7 @@ export const Header: React.FC<HeaderProps> = ({
               />
             </button>
 
-            {/* Profile Dropdown Menu (Gaya RedesignFieldworkGuciMasLite: Avatar + Name + ChevronDown) */}
+            {/* Profile Dropdown Menu */}
             <div className="relative">
               <button
                 type="button"
@@ -284,7 +279,20 @@ export const Header: React.FC<HeaderProps> = ({
                       </div>
                     </div>
 
-                    {!isMasterSuper && (
+                    {onOpenAppGuide ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setProfileMenuOpen(false);
+                          onOpenAppGuide();
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer"
+                      >
+                        <HelpCircle size={16} className="text-[var(--accent-text)]" aria-hidden="true" />
+                        <span>Panduan Aplikasi</span>
+                      </button>
+                    ) : !isMasterSuper ? (
                       <button
                         type="button"
                         role="menuitem"
@@ -297,7 +305,7 @@ export const Header: React.FC<HeaderProps> = ({
                         <BookOpen size={16} className="text-[var(--text-muted)]" aria-hidden="true" />
                         <span>Panduan Penggunaan</span>
                       </button>
-                    )}
+                    ) : null}
 
                     <button
                       type="button"
@@ -353,7 +361,7 @@ export const Header: React.FC<HeaderProps> = ({
                 value={jumpQuery}
                 onChange={e => setJumpQuery(e.target.value)}
                 aria-label="Ketik nama menu"
-                placeholder="Cari menu (contoh: Dashboard, Penawaran, Gudang, SPK)..."
+                placeholder="Cari menu, misalnya Laporan Kerja..."
                 className="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
               <button

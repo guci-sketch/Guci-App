@@ -1,11 +1,17 @@
+import { publicAppOrigin } from '@/shared/lib/publicAppOrigin';
 import { motion, AnimatePresence } from 'framer-motion';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+  ADMIN_TAB_VARIANTS,
+  COLLAPSE_PANEL_VARIANTS,
+  MODAL_BACKDROP_VARIANTS,
+  MODAL_PANEL_VARIANTS,
+} from '@/shared/lib/motion';
 import {
   WorkReport,
   WorkReportListItem,
   Project,
   ExecutorStats,
-  AuditLogEntry,
   RiskConfig,
   DocumentationPhoto,
   ReportFilters,
@@ -16,25 +22,23 @@ import {
 } from '@/entities/types';
 import {
   fetchAdminReports,
+  fetchAllAdminReports,
   fetchAdminReportDetail,
   fetchAdminSummary,
   fetchExecutors,
   fetchAdminProjects,
-  fetchAuditLogs,
   fetchRiskConfig,
   updateRiskConfig,
   resetRiskConfig,
   reviewReport,
-  downloadReportsCsv,
+
   fetchUsers,
   suspendUser,
   activateUser,
   deleteUser,
   createUser,
+  resetUserPassword,
   AdminUser,
-  fetchPhotoPurgePreview,
-  purgeOldPhotos,
-  PhotoPurgePreview,
 } from '@/shared/api/admin';
 import { getQuotations } from '@/shared/api/quotationService';
 import {
@@ -49,16 +53,26 @@ import {
   AlertDialogTrigger,
 } from '@/shared/ui/alert-dialog';
 import { Skeleton } from '@/shared/ui/skeleton';
-import { fetchLatestLocations, UserLocation } from '@/shared/api/location';
+import { fetchTrackingSnapshot } from '@/shared/api/location';
+import { trackingClock, trackingFreshness, type TrackingSnapshot } from '@/shared/api/trackingEvidence';
 import { ApiError } from '@/shared/api/client';
+import { allPeriodReportFilters, FINISHED_STATUS_FILTER, isReviewableStatus, reportDatePreset } from '@/shared/api/adminReportFilters';
+import { createReportSelection, isCurrentReportSelection, type ReportSelectionTicket } from './reportSelectionGuard';
 import { RiskBadge } from '../common/RiskBadge';
 import { LocationMap } from '../maps/LocationMap';
 import { AllProjectsMap } from '../maps/AllProjectsMap';
 import { PhotoViewerModal } from '../common/PhotoViewerModal';
 import { AuthedImage } from '../common/AuthedImage';
 import { RISK_LEVEL_OPTIONS, STATUS_OPTIONS, getWorkReportStatusMeta } from '@/shared/utils/riskMeta';
+import { reportExportRows, reportRowsToCsv } from '@/shared/utils/reportExportRows';
+import { debugStep, reportFailure } from '@/shared/utils/fieldworkDiagnostics';
 import { exportTableToExcel, exportTableToPDF } from '@/shared/utils/exportUtils';
 import { exportReportToPdf } from '@/shared/utils/pdfExport';
+import {
+  buildArchivePhotoEntries,
+  downloadRawPhotosArchiveAndOffload,
+  type ArchivePhotoEntry,
+} from '@/shared/utils/photoArchiveExporter';
 import { SERVICE_TYPE_OPTIONS, getServiceTypeMeta, APPLICATION_METHOD_LABELS } from '@/shared/utils/serviceMeta';
 import {
   LayoutDashboard,
@@ -93,6 +107,7 @@ import {
   Lock,
   Plus,
   Copy,
+  LogOut,
 } from 'lucide-react';
 
 import { useAuth } from '@/app/providers/AuthContext';
@@ -103,8 +118,12 @@ import { MonthlyRecapBuilderModal } from '@/widgets/admin/MonthlyRecapBuilderMod
 import { canGenerateMonthlyRecap } from '@/shared/lib/permenkesRecapEngine';
 import { CompanyPicker } from '@/widgets/admin/CompanyPicker';
 import { OperationsAnalyticsBento, ExecutiveQuotationSummary } from '@/widgets/admin/OperationsAnalyticsBento';
+import { ClaimEventsPanel } from '@/widgets/admin/ClaimEventsPanel';
+import { fetchDashboardReportData, type DashboardReportData } from './dashboardReportData';
+import { AdminTaskAssignment } from '@/widgets/admin/AdminTaskAssignment';
 import { isDirectorUser } from '@/shared/lib/roles';
 import { useAuthStore } from '@/app/store/authStore';
+import { supabase } from '@/shared/lib/supabase';
 import { useTheme } from '@/shared/hooks/useTheme';
 import { InventoryPage } from '../../pages/inventory/InventoryPage';
 import { KontrolRayapPage } from '../../pages/customers/KontrolRayapPage';
@@ -117,6 +136,8 @@ import { SPKPage } from '../../pages/spk/SPKPage';
 import { CompaniesPage } from '../../pages/super-admin/CompaniesPage';
 import { Header } from '../common/Header';
 import { AppLayout } from '../common/AppLayout';
+import { AppGuideTour, type AppGuideMode } from '../common/AppGuideTour';
+import { RoleGuidebookModal } from '../common/RoleGuidebookModal';
 
 type Tab =
   | 'dashboard'
@@ -124,7 +145,6 @@ type Tab =
   | 'anomalies'
   | 'projects'
   | 'executors'
-  | 'audit'
   | 'risk-config'
   | 'tracking'
   | 'approval'
@@ -146,23 +166,6 @@ const DATE_PRESETS = [
   { id: 'last7days', label: '7 Hari' },
   { id: 'last30days', label: '30 Hari' },
 ] as const;
-
-function presetToRange(preset: string): { startDate?: string; endDate?: string } {
-  const today = new Date();
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
-  if (preset === 'today') return { startDate: iso(today), endDate: iso(today) };
-  if (preset === 'last7days') {
-    const start = new Date(today);
-    start.setDate(start.getDate() - 6);
-    return { startDate: iso(start), endDate: iso(today) };
-  }
-  if (preset === 'last30days') {
-    const start = new Date(today);
-    start.setDate(start.getDate() - 29);
-    return { startDate: iso(start), endDate: iso(today) };
-  }
-  return {};
-}
 
 const MotionDiv = motion.div as any;
 
@@ -213,26 +216,35 @@ export const AdminDashboard: React.FC = () => {
   const [creatingUser, setCreatingUser] = useState(false);
   const [userSearchQ, setUserSearchQ] = useState('');
   const [memberStatusFilter, setMemberStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
-  const [memberGeofenceMap, setMemberGeofenceMap] = useState<Record<string, boolean>>({});
   const [trackingMode, setTrackingMode] = useState<'live' | 'journey'>('live');
   const [trackingMemberSearch, setTrackingMemberSearch] = useState('');
   const [selectedTrackingUserId, setSelectedTrackingUserId] = useState<string | null>(null);
   const [defaultGeofenceRadius, setDefaultGeofenceRadius] = useState<number>(250);
   const [geofenceRadiusSaved, setGeofenceRadiusSaved] = useState<boolean>(false);
   const [visitTargets, setVisitTargets] = useState<Record<string, number>>({});
-  const [liveTrackingEnabled, setLiveTrackingEnabled] = useState<boolean>(true);
   const [masterFeedbackEnabled, setMasterFeedbackEnabled] = useState<boolean>(true);
   const [liveTrackingAreas, setLiveTrackingAreas] = useState<{ id: string; name: string; radiusMeters: number }[]>([
     { id: 'area-1', name: 'Area Operasional Jabodetabek', radiusMeters: 250 },
   ]);
   const [newTrackingAreaName, setNewTrackingAreaName] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [appGuideMode, setAppGuideMode] = useState<AppGuideMode>('idle');
+  const [showRoleGuidebook, setShowRoleGuidebook] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [inviteLink, setInviteLink] = useState<{ url: string; expiresAt: string } | null>(null);
   const [isGeneratingInvite, setIsGeneratingInvite] = useState(false);
-  const [reports, setReports] = useState<WorkReportListItem[]>([]);
-  const [reportsLoading, setReportsLoading] = useState(false);
-  const [reportsError, setReportsError] = useState<string | null>(null);
+  const [reportListResult, setReportListResult] = useState<{ key: string; reports: WorkReportListItem[]; totalPages: number; totalCount: number } | null>(null);
+  const reportsRequestRef = useRef(0);
+  const [dashboardData, setDashboardData] = useState<DashboardReportData | null>(null);
+  const dashboardRequestRef = useRef(0);
+  const initialOverviewRequestRef = useRef(0);
+  const refreshOverviewRequestRef = useRef(0);
+  const dashboardScope = `${user?.uid ?? ''}:${(isSuper ? activeCompanyId : user?.companyId) ?? ''}`;
+  const dashboardDataScopeRef = useRef('');
+  const dashboardScopeRef = useRef(dashboardScope);
+  dashboardScopeRef.current = dashboardScope;
+  const [isReportsLoading, setReportsLoading] = useState(false);
+  const [reportsErrorState, setReportsError] = useState<{ key: string; message: string } | null>(null);
 
   const [quotationsList, setQuotationsList] = useState<Quotation[]>([]);
 
@@ -246,9 +258,16 @@ export const AdminDashboard: React.FC = () => {
 
   const [executors, setExecutors] = useState<ExecutorStats[]>([]);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[] | null>(null);
   const [riskConfig, setRiskConfig] = useState<RiskConfig | null>(null);
-  const [userLocations, setUserLocations] = useState<UserLocation[]>([]);
+  const trackingKey = JSON.stringify([dashboardScope, trackingMode]);
+  const trackingKeyRef = useRef(trackingKey);
+  trackingKeyRef.current = trackingKey;
+  const trackingRequestRef = useRef(0);
+  const [trackingResult, setTrackingResult] = useState<{ key: string; data: TrackingSnapshot } | null>(null);
+  const [trackingError, setTrackingError] = useState<{ key: string; message: string } | null>(null);
+  const [trackingLoading, setTrackingLoading] = useState(false);
+  const trackingData = trackingResult?.key === trackingKey ? trackingResult.data : null;
+  const userLocations = trackingData?.locations ?? [];
 
   const [summaryData, setSummaryData] = useState<KPIStats | null>(null);
   const kpi = summaryData ?? EMPTY_KPI;
@@ -260,7 +279,10 @@ export const AdminDashboard: React.FC = () => {
 
   const [datePreset, setDatePreset] = useState<string>('all');
   const [filters, setFilters] = useState<ReportFilters>(DEFAULT_FILTERS);
-  const [previousStatusFilter, setPreviousStatusFilter] = useState<string | null>(null);
+  const [dashboardFilterSnapshot, setDashboardFilterSnapshot] = useState<{
+    filters: ReportFilters; datePreset: string; searchInput: string;
+  } | null>(null);
+  const previousStatusFilter = dashboardFilterSnapshot?.filters.status ?? null;
   const [cameFromDashboard, setCameFromDashboard] = useState(false);
   const [previousFiltersSnapshot, setPreviousFiltersSnapshot] = useState<{
     filters: ReportFilters;
@@ -272,9 +294,14 @@ export const AdminDashboard: React.FC = () => {
   const [recapModalMode, setRecapModalMode] = useState<'PCO' | 'AR'>('PCO');
   const [searchInput, setSearchInput] = useState('');
 
-  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+  const [detailSelection, setDetailSelection] = useState<ReportSelectionTicket | null>(null);
+  const detailSelectionRef = useRef<ReportSelectionTicket | null>(null);
+  const selectedReportId = detailSelection?.scope === dashboardScope ? detailSelection.id : null;
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
-  const [selectedReport, setSelectedReport] = useState<WorkReport | null>(null);
+  const [detailResult, setDetailResult] = useState<{ ticket: ReportSelectionTicket; report: WorkReport } | null>(null);
+  const selectedReport = detailResult && isCurrentReportSelection(detailSelection, detailResult.ticket, dashboardScope, detailResult.report.id)
+    ? detailResult.report : null;
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [viewingPhoto, setViewingPhoto] = useState<DocumentationPhoto | null>(null);
@@ -283,8 +310,36 @@ export const AdminDashboard: React.FC = () => {
   const [isSubmittingReview, setIsSubmittingReview] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-  const [totalCount, setTotalCount] = useState(0);
+  const reviewPendingRef = useRef(new Set<string>());
+  const reviewKey = (ticket: ReportSelectionTicket) => JSON.stringify([ticket.scope, ticket.id]);
+  const isDetailCurrent = useCallback((ticket: ReportSelectionTicket | null, reportId?: string) =>
+    isCurrentReportSelection(detailSelectionRef.current, ticket, dashboardScopeRef.current, reportId), []);
+  const setSelectedReportId = useCallback((id: string | null) => {
+    const ticket = id ? createReportSelection(dashboardScopeRef.current, id) : null;
+    detailSelectionRef.current = ticket;
+    setDetailSelection(ticket);
+    setDetailResult(null);
+    setDetailError(null);
+    setDetailLoading(Boolean(ticket));
+    setViewingPhoto(null);
+    setAdminReviewNotes('');
+    setIsReviewing(false);
+    setIsSubmittingReview(!!ticket && reviewPendingRef.current.has(reviewKey(ticket)));
+  }, []);
+  const acceptDetailResult = useCallback((ticket: ReportSelectionTicket, report: WorkReport) => {
+    if (!isDetailCurrent(ticket, report.id)) return false;
+    setDetailResult({ ticket, report });
+    return true;
+  }, [isDetailCurrent]);
+
+  // State untuk Unduh Arsip Foto Raw (.ZIP kompatibel WinRAR) & Offload Database
+  const [archiveModalOpen, setArchiveModalOpen] = useState(false);
+  const [archiveTargetReports, setArchiveTargetReports] = useState<WorkReport[]>([]);
+  const [archivePreviewEntries, setArchivePreviewEntries] = useState<ArchivePhotoEntry[]>([]);
+  const [archivePreparing, setArchivePreparing] = useState(false);
+  const [archiveDownloading, setArchiveDownloading] = useState(false);
+  
+  const [archiveScopeTitle, setArchiveScopeTitle] = useState('Semua Laporan pada Filter');
 
   // Feedback banner & reversible undo state
   const [actionBanner, setActionBanner] = useState<{
@@ -324,7 +379,7 @@ export const AdminDashboard: React.FC = () => {
 
   /** Unduh Laporan Kunjungan (PDF) untuk laporan yang sedang dibuka. */
   const handleDownloadVisitReport = async () => {
-    if (!selectedReport || pdfBusy) return;
+    if (!selectedReport || !isDetailCurrent(detailSelection, selectedReport.id) || pdfBusy) return;
     setPdfBusy(true);
     try {
       const companyId =
@@ -332,12 +387,12 @@ export const AdminDashboard: React.FC = () => {
       await exportReportToPdf(selectedReport, undefined, {
         companyId,
         createdBy: user?.name ?? selectedReport.executorName,
+        isCurrent: () => isDetailCurrent(detailSelection, selectedReport.id),
       });
     } catch (err) {
-      console.error('[pdf] gagal membuat laporan kunjungan', err);
       setActionBanner({
         tone: 'error',
-        message: 'Gagal membuat PDF laporan kunjungan. Periksa data laporan lalu coba lagi.',
+        message: reportFailure('VISIT_PDF', err, 'PDF kunjungan belum dapat dibuat. Periksa data laporan lalu coba lagi.').message,
       });
     } finally {
       setPdfBusy(false);
@@ -349,29 +404,39 @@ export const AdminDashboard: React.FC = () => {
   }, [filters, datePreset, searchInput]);
 
   const effectiveFilters = useMemo<ReportFilters>(
-    () => ({ ...filters, ...presetToRange(datePreset), search: searchInput, page, limit: 20 }),
+    () => ({ ...filters, ...reportDatePreset(datePreset, new Date(), filters), search: searchInput, page, limit: 20 }),
     [filters, datePreset, searchInput, page]
   );
 
+  const reportListKey = JSON.stringify([dashboardScope, effectiveFilters]);
+  const reportListKeyRef = useRef(reportListKey);
+  reportListKeyRef.current = reportListKey;
+  const matchedReportList = reportListResult?.key === reportListKey ? reportListResult : null;
+  const reports = matchedReportList?.reports ?? [];
+  const totalPages = matchedReportList?.totalPages ?? 1;
+  const totalCount = matchedReportList?.totalCount ?? 0;
+  const reportsError = reportsErrorState?.key === reportListKey ? reportsErrorState.message : null;
+  const reportsLoading = isReportsLoading || (!matchedReportList && !reportsError);
+
   const loadReports = useCallback(async () => {
-    if (!isAdmin || (isSuper && !activeCompanyId)) return;
+    if (!isAdmin || (isSuper && !activeCompanyId) || reportListKeyRef.current !== reportListKey) return;
+    const request = ++reportsRequestRef.current;
+    const current = () => request === reportsRequestRef.current && reportListKey === reportListKeyRef.current;
     setReportsLoading(true);
     setReportsError(null);
     try {
       const res = await fetchAdminReports(effectiveFilters);
-      setReports(res.reports);
-      setTotalPages(res.totalPages || 1);
-      setTotalCount(res.totalCount || res.reports.length);
+      if (!current()) return;
+      setReportListResult({ key: reportListKey, reports: res.reports,
+        totalPages: res.totalPages, totalCount: res.totalCount });
     } catch (err) {
-      setReportsError(
-        err instanceof ApiError
-          ? err.message
-          : 'Daftar laporan belum dapat dimuat. Periksa koneksi internet Anda lalu coba lagi.'
-      );
+      if (!current()) return;
+      setReportsError({ key: reportListKey, message:
+        reportFailure('REPORT_LIST', err, 'Daftar laporan belum dapat dimuat. Muat ulang lalu coba lagi.').message });
     } finally {
-      setReportsLoading(false);
+      if (current()) setReportsLoading(false);
     }
-  }, [effectiveFilters, isAdmin, isSuper, activeCompanyId]);
+  }, [effectiveFilters, isAdmin, isSuper, activeCompanyId, reportListKey]);
 
   useEffect(() => {
     if (!isAdmin || (isSuper && !activeCompanyId)) return;
@@ -379,50 +444,85 @@ export const AdminDashboard: React.FC = () => {
     return () => clearTimeout(t);
   }, [loadReports, isAdmin, isSuper, activeCompanyId]);
 
+  const loadDashboardReports = useCallback(async () => {
+    if (!isAdmin) return;
+    const companyId = (isSuper ? activeCompanyId : user?.companyId) ?? '';
+    const scope = `${user?.uid ?? ''}:${companyId}`;
+    if (scope !== dashboardScopeRef.current) return;
+    const requestId = ++dashboardRequestRef.current;
+    const data = await fetchDashboardReportData(companyId, supabase);
+    if (requestId === dashboardRequestRef.current && scope === dashboardScopeRef.current) {
+      dashboardDataScopeRef.current = scope;
+      setDashboardData(data);
+    }
+  }, [isAdmin, isSuper, activeCompanyId, user?.companyId, user?.uid]);
+
   const loadInitialDashboard = useCallback(async () => {
     if (!isAdmin || (isSuper && !activeCompanyId)) {
       setIsLoading(false);
       return;
     }
+    if (dashboardScope !== dashboardScopeRef.current) return;
+    const request = ++initialOverviewRequestRef.current;
+    const current = () => request === initialOverviewRequestRef.current && dashboardScope === dashboardScopeRef.current;
+    if (!current()) return;
     setIsLoading(true);
     setLoadError(null);
     setStaleRefreshError(null);
     try {
       const targetCompany = (isSuper ? activeCompanyId : user?.companyId) ?? '';
-      const [summary, projectRes, executorList, quos, latestLocs] = await Promise.all([
+      const [summary, projectRes, executorList, quos] = await Promise.all([
         fetchAdminSummary(),
         fetchAdminProjects({ limit: 24, page: 1 }),
         fetchExecutors(),
         targetCompany ? getQuotations({ companyId: targetCompany }).catch(() => []) : Promise.resolve([]),
-        fetchLatestLocations().catch(() => []),
       ]);
+      if (!current()) return;
       setSummaryData(summary);
       setProjects(projectRes.projects);
       setProjectTotalPages(projectRes.totalPages || 1);
       setProjectTotalCount(projectRes.totalCount || projectRes.projects.length);
       setExecutors(executorList);
       setQuotationsList(quos);
-      setUserLocations(latestLocs);
-      await loadReports();
+      await loadDashboardReports();
     } catch (err) {
-      setLoadError(
+      if (current()) setLoadError(
         err instanceof ApiError
           ? err.message
           : 'Ringkasan operasional belum dapat dimuat. Periksa koneksi internet Anda lalu coba lagi.'
       );
     } finally {
-      setIsLoading(false);
+      if (current()) setIsLoading(false);
     }
-  }, [isAdmin, isSuper, activeCompanyId, user?.companyId, loadReports]);
+  }, [isAdmin, isSuper, activeCompanyId, user?.companyId, loadDashboardReports, dashboardScope]);
+
+  useEffect(() => {
+    if (activeTab !== 'dashboard' || !isAdmin) return;
+    void loadDashboardReports().catch(() => {
+      setStaleRefreshError('Data dashboard belum dapat dimuat. Silakan coba lagi.');
+    });
+  }, [activeTab, isAdmin, loadDashboardReports]);
 
   // Reset state saat SUPERADMIN berpindah perusahaan agar data perusahaan lama tidak pernah ditampilkan sebagai data baru
   useEffect(() => {
+    ++dashboardRequestRef.current;
+    ++initialOverviewRequestRef.current;
+    ++refreshOverviewRequestRef.current;
+    setIsRefreshingSummary(false);
+    setDashboardData(null);
     setSummaryData(null);
     setQuotationsList([]);
-    setReports([]);
+    ++reportsRequestRef.current;
+    setReportListResult(null);
+    setReportsLoading(false);
+    setReportsError(null);
     setProjects([]);
     setExecutors([]);
-    setAuditLogs(null);
+    ++trackingRequestRef.current;
+    setTrackingResult(null);
+    setTrackingError(null);
+    setTrackingLoading(false);
+    setSelectedTrackingUserId(null);
     setRiskConfig(null);
     setAdminUsers([]);
     setSelectedReportId(null);
@@ -434,6 +534,10 @@ export const AdminDashboard: React.FC = () => {
 
   const refreshSummaryAndReports = useCallback(async () => {
     if (!isAdmin || (isSuper && !activeCompanyId)) return;
+    if (dashboardScope !== dashboardScopeRef.current) return;
+    const request = ++refreshOverviewRequestRef.current;
+    const current = () => request === refreshOverviewRequestRef.current && dashboardScope === dashboardScopeRef.current;
+    if (!current()) return;
     setIsRefreshingSummary(true);
     setStaleRefreshError(null);
     try {
@@ -442,11 +546,14 @@ export const AdminDashboard: React.FC = () => {
         fetchAdminSummary(),
         targetCompany ? getQuotations({ companyId: targetCompany }).catch(() => quotationsList) : Promise.resolve([]),
         loadReports(),
+        loadDashboardReports(),
       ]);
+      if (!current()) return;
       setSummaryData(summary);
       setQuotationsList(quos);
       setLoadError(null);
     } catch (err) {
+      if (!current()) return;
       const msg =
         err instanceof ApiError
           ? err.message
@@ -457,9 +564,9 @@ export const AdminDashboard: React.FC = () => {
         setLoadError(msg);
       }
     } finally {
-      setIsRefreshingSummary(false);
+      if (current()) setIsRefreshingSummary(false);
     }
-  }, [isAdmin, isSuper, activeCompanyId, user?.companyId, loadReports, summaryData, quotationsList]);
+  }, [isAdmin, isSuper, activeCompanyId, user?.companyId, loadReports, loadDashboardReports, summaryData, quotationsList, dashboardScope]);
 
   const quotationSummary = useMemo<ExecutiveQuotationSummary | null>(() => {
     if (!isAdmin) return null;
@@ -476,68 +583,97 @@ export const AdminDashboard: React.FC = () => {
     };
   }, [isAdmin, quotationsList]);
 
+  const loadTracking = useCallback(async () => {
+    const companyId = (isSuper ? activeCompanyId : user?.companyId) ?? '';
+    if (!isAdmin || !companyId || trackingKeyRef.current !== trackingKey) return;
+    const request = ++trackingRequestRef.current;
+    const current = () => request === trackingRequestRef.current && trackingKeyRef.current === trackingKey;
+    setTrackingLoading(true);
+    setTrackingError(null);
+    // Do not present previous data as a successful current fetch on failure.
+    setTrackingResult(null);
+    try {
+      const data = await fetchTrackingSnapshot(companyId, trackingMode);
+      if (current()) setTrackingResult({ key: trackingKey, data });
+    } catch (error) {
+      if (current()) setTrackingError({ key: trackingKey, message: error instanceof Error
+        ? error.message : 'Data pelacakan belum dapat dimuat. Silakan coba lagi.' });
+    } finally {
+      if (current()) setTrackingLoading(false);
+    }
+  }, [isAdmin, isSuper, activeCompanyId, user?.companyId, trackingMode, trackingKey]);
+
+  useEffect(() => {
+    if (activeTab === 'tracking') void loadTracking();
+  }, [activeTab, loadTracking]);
+
   useEffect(() => {
     if (!isAdmin || (isSuper && !activeCompanyId)) return;
-    if ((activeTab === 'audit' || activeTab === 'templates' || activeTab === 'risk-config') && auditLogs === null) {
-      fetchAuditLogs()
-        .then(setAuditLogs)
-        .catch(() => setAuditLogs([]));
-    }
     if ((activeTab === 'risk-config' || activeTab === 'templates' || activeTab === 'reports' || activeTab === 'anomalies') && riskConfig === null) {
       fetchRiskConfig()
         .then(setRiskConfig)
         .catch(() => undefined);
-    }
-    if (activeTab === 'tracking') {
-      fetchLatestLocations()
-        .then(setUserLocations)
-        .catch(() => setUserLocations([]));
     }
     if (activeTab === 'approval' || activeTab === 'executors') {
       fetchUsers()
         .then(setAdminUsers)
         .catch(() => setAdminUsers([]));
     }
-  }, [activeTab, auditLogs, riskConfig, isAdmin, isSuper, activeCompanyId]);
+  }, [activeTab, riskConfig, isAdmin, isSuper, activeCompanyId]);
 
   useEffect(() => {
-    if (!selectedReportId) {
-      setSelectedReport(null);
-      return;
-    }
+    const ticket = detailSelection;
+    if (!ticket || !isDetailCurrent(ticket)) return;
+    let canceled = false;
     setDetailLoading(true);
-    fetchAdminReportDetail(selectedReportId)
-      .then(setSelectedReport)
-      .catch(() => setSelectedReport(null))
-      .finally(() => setDetailLoading(false));
-  }, [selectedReportId]);
+    fetchAdminReportDetail(ticket.id)
+      .then(report => {
+        if (canceled || !isDetailCurrent(ticket)) return;
+        if (!acceptDetailResult(ticket, report)) throw new Error('Identitas laporan tidak sesuai.');
+      })
+      .catch(err => {
+        if (!canceled && isDetailCurrent(ticket)) setDetailError(
+          reportFailure('REPORT_DETAIL', err, 'Detail laporan belum dapat dimuat. Muat ulang lalu coba lagi.').message
+        );
+      })
+      .finally(() => {
+        if (!canceled && isDetailCurrent(ticket)) setDetailLoading(false);
+      });
+    return () => { canceled = true; };
+  }, [detailSelection, dashboardScope, isDetailCurrent, acceptDetailResult]);
 
   const visibleReports = useMemo(() => {
     if (activeTab === 'anomalies') return reports.filter(r => r.status === 'FLAGGED' || r.riskScore >= 40);
     return reports;
   }, [reports, activeTab]);
 
+  const applyAllPeriodStatus = useCallback((nextStatus: string) => {
+    setFilters(allPeriodReportFilters(nextStatus));
+    setDatePreset('all');
+    setSearchInput('');
+    setPage(1);
+    setActiveTab('reports');
+  }, []);
+
   const handleSelectStatusFromBento = useCallback(
     (nextStatus: string) => {
-      setPreviousStatusFilter(filters.status);
-      setFilters(prev => ({ ...prev, status: nextStatus }));
-      if (nextStatus !== 'ALL') {
-        setCameFromDashboard(true);
-        setActiveTab(nextStatus === 'FLAGGED' ? 'anomalies' : 'reports');
-      }
+      setDashboardFilterSnapshot({ filters: { ...filters }, datePreset, searchInput });
+      setCameFromDashboard(true);
+      applyAllPeriodStatus(nextStatus);
     },
-    [filters.status]
+    [filters, datePreset, searchInput, applyAllPeriodStatus]
   );
 
   const handleUndoStatusFilter = useCallback(() => {
-    if (previousStatusFilter === null) return;
-    setFilters(prev => ({ ...prev, status: previousStatusFilter }));
-    setPreviousStatusFilter(null);
-    if (cameFromDashboard) {
-      setCameFromDashboard(false);
-      setActiveTab('dashboard');
-    }
-  }, [previousStatusFilter, cameFromDashboard]);
+    if (!dashboardFilterSnapshot) return;
+    setFilters(dashboardFilterSnapshot.filters);
+    setDatePreset(dashboardFilterSnapshot.datePreset);
+    setSearchInput(dashboardFilterSnapshot.searchInput);
+    setPage(1);
+    setDashboardFilterSnapshot(null);
+    setCameFromDashboard(false);
+    setActiveTab('dashboard');
+  }, [dashboardFilterSnapshot]);
 
   const handleResetAllFilters = useCallback(() => {
     setPreviousFiltersSnapshot({
@@ -574,18 +710,18 @@ export const AdminDashboard: React.FC = () => {
   const handleGenerateInvite = async (role: AdminUser['role']) => {
     const companyId = (isSuper ? activeCompanyId : user?.companyId) ?? null;
     if (!user || !companyId) {
-      setActionBanner({ tone: 'error', message: 'Pilih perusahaan terlebih dahulu sebelum membuat link undangan.' });
+      setActionBanner({ tone: 'error', message: 'Pilih perusahaan terlebih dahulu sebelum membuat tautan undangan.' });
       return;
     }
     try {
       setIsGeneratingInvite(true);
       const res = await generateInvite(role, { companyId, createdBy: user.uid });
-      const url = `${window.location.origin}/signup?invite=${res.token}`;
+      const url = `${publicAppOrigin()}/signup?invite=${res.token}`;
       setInviteLink({ url, expiresAt: res.expiresAt.toLocaleString('id-ID') });
     } catch (err) {
       setActionBanner({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Gagal membuat link undangan. Coba lagi.',
+        message: err instanceof Error ? err.message : 'Gagal membuat tautan undangan. Coba lagi.',
       });
     } finally {
       setIsGeneratingInvite(false);
@@ -602,7 +738,7 @@ export const AdminDashboard: React.FC = () => {
       setNewUser({ name: '', email: '', password: '', role: 'TEKNISI_LAPANGAN', phone: '' });
       setActionBanner({
         tone: 'success',
-        message: `Akun ${created.email} berhasil dibuat. Bagikan email dan kata sandi awal kepada pengguna.`,
+        message: `Akun ${created.email} sudah terkonfirmasi dan dapat langsung login. Sampaikan kata sandi awal secara privat.`,
       });
     } catch (err) {
       setActionBanner({
@@ -614,11 +750,26 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
+  const handleResetPasswordToDefault = async (targetUser: AdminUser) => {
+    try {
+      await resetUserPassword(targetUser.id, targetUser.email);
+      setActionBanner({
+        tone: 'success',
+        message: `Permintaan tautan pemulihan untuk ${targetUser.email} telah dikirim.`,
+      });
+    } catch (err) {
+      setActionBanner({
+        tone: 'error',
+        message: err instanceof Error ? err.message : 'Gagal mereset kata sandi pengguna.',
+      });
+    }
+  };
+
   const handleActivate = async (targetUser: AdminUser) => {
     if (!isDirector && targetUser.role === 'ADMIN') {
       setActionBanner({
         tone: 'error',
-        message: 'Admin tidak memiliki wewenang untuk mengubah status akun Admin lain. Hanya Direktur yang berwenang.',
+        message: 'Hanya Direktur yang dapat mengubah status akun Admin lain.',
       });
       return;
     }
@@ -647,7 +798,7 @@ export const AdminDashboard: React.FC = () => {
     if (!isDirector && targetUser.role === 'ADMIN') {
       setActionBanner({
         tone: 'error',
-        message: 'Admin tidak memiliki wewenang untuk menonaktifkan akun Admin lainnya. Hanya Direktur yang berwenang.',
+        message: 'Hanya Direktur yang dapat menonaktifkan akun Admin lain.',
       });
       return;
     }
@@ -677,14 +828,14 @@ export const AdminDashboard: React.FC = () => {
     if (!isDirector && targetUser?.role === 'ADMIN') {
       setActionBanner({
         tone: 'error',
-        message: 'Admin tidak memiliki wewenang untuk menghapus akun Admin lainnya. Hanya Direktur yang berwenang.',
+        message: 'Hanya Direktur yang dapat menghapus akun Admin lain.',
       });
       return;
     }
     try {
       await deleteUser(id);
       setAdminUsers(prev => prev.filter(u => u.id !== id));
-      setActionBanner({ tone: 'success', message: 'Akun pengguna berhasil dihapus secara permanen.' });
+      setActionBanner({ tone: 'success', message: 'Akun pengguna dihapus permanen.' });
     } catch (e: any) {
       setActionBanner({
         tone: 'error',
@@ -693,46 +844,145 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleExportExcel = () => {
-    exportTableToExcel(reports, 'Laporan_FieldWork');
-  };
-
-  const handleExportPDF = () => {
-    const cols = ['projectName', 'clientName', 'executorName', 'status', 'riskScore'];
-    exportTableToPDF(reports, cols, 'Laporan Lapangan', 'Laporan_FieldWork');
-  };
-
-  const handleExportCsv = async () => {
-    if (isExporting) return;
+  const exportBusyRef = useRef(false);
+  const exportTabRef = useRef(activeTab);
+  exportTabRef.current = activeTab;
+  const handleExport = async (format: 'PDF' | 'EXCEL' | 'CSV') => {
+    if (exportBusyRef.current || reportsLoading || reportsError) return;
+    exportBusyRef.current = true;
     setIsExporting(true);
+    const scope = dashboardScopeRef.current, filterKey = reportListKeyRef.current;
+    const current = () => dashboardScopeRef.current === scope && reportListKeyRef.current === filterKey && exportTabRef.current === activeTab;
+    debugStep('REPORT_EXPORT_' + format, 'start');
     try {
-      await downloadReportsCsv(effectiveFilters);
-    } catch {
+      const fetched = await fetchAllAdminReports(effectiveFilters);
+      if (!current()) return;
+      const selected = activeTab === 'anomalies' ? fetched.filter(r => r.status === 'FLAGGED' || r.riskScore >= 40) : fetched;
+      const rows = reportExportRows(selected);
+      if (!rows.length) {
+        setActionBanner({ tone: 'info', message: 'Tidak ada laporan sesuai filter untuk diekspor.' });
+        return;
+      }
+      if (format === 'PDF') {
+        const cols = ['Tanggal', 'Proyek', 'Klien', 'Teknisi', 'Layanan', 'Status', 'Skor Risiko', 'Level Risiko'];
+        exportTableToPDF(rows, cols, 'Laporan Lapangan', 'Laporan_FieldWork');
+      } else if (format === 'EXCEL') exportTableToExcel(rows, 'Laporan_FieldWork');
+      else {
+        const url = URL.createObjectURL(new Blob(['\uFEFF', reportRowsToCsv(rows)], { type: 'text/csv;charset=utf-8;' }));
+        const a = document.createElement('a');
+        a.href = url; a.download = 'Laporan_FieldWork.csv'; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
+      debugStep('REPORT_EXPORT_' + format, 'success', rows.length);
+      setActionBanner({ tone: 'success', message: `File ${format} berisi ${rows.length} laporan sesuai filter telah dibuat. Periksa daftar unduhan.` });
+    } catch (err) {
+      if (current()) setActionBanner({ tone: 'error', message: reportFailure('REPORT_EXPORT_' + format, err, 'Ekspor belum berhasil. Muat ulang laporan lalu coba lagi.').message });
+    } finally {
+      exportBusyRef.current = false; setIsExporting(false);
+    }
+  };
+
+  /**
+   * Membuka modal Unduh Arsip Foto Raw (.ZIP kompatibel WinRAR) untuk 1 laporan yang sedang dibuka.
+   */
+  const archiveScopeRef = useRef(dashboardScope);
+  const handleOpenArchiveForSingleReport = (report: WorkReport) => {
+    archiveScopeRef.current = dashboardScopeRef.current;
+    const entries = buildArchivePhotoEntries([report]);
+    setArchiveScopeTitle(`${report.clientName || report.projectName} — ${report.executorName}`);
+    setArchiveTargetReports([report]);
+    setArchivePreviewEntries(entries);
+    setArchiveModalOpen(true);
+  };
+
+  /**
+   * Membuka modal Unduh Arsip Foto Raw (.ZIP kompatibel WinRAR) untuk seluruh laporan pada daftar filter aktif.
+   */
+  const handleOpenArchiveForFilteredReports = async () => {
+    if (archivePreparing) return;
+    archiveScopeRef.current = dashboardScopeRef.current;
+    const scope = archiveScopeRef.current;
+    setArchivePreparing(true);
+    setArchiveModalOpen(true);
+    setArchiveScopeTitle(`Halaman Laporan Aktif (${visibleReports.length} laporan)`);
+    setArchivePreviewEntries([]); setArchiveTargetReports([]);
+    try {
+      const fullReports = await Promise.all(
+        visibleReports.map(r => fetchAdminReportDetail(r.id))
+      );
+      if (scope !== dashboardScopeRef.current) throw new Error('Sesi atau perusahaan aktif berubah.');
+      const validReports = fullReports;
+      const entries = buildArchivePhotoEntries(validReports);
+      setArchiveTargetReports(validReports);
+      setArchivePreviewEntries(entries);
+    } catch (err) {
+      setArchiveModalOpen(false); setArchivePreviewEntries([]); setArchiveTargetReports([]);
+      setActionBanner({ tone: 'error', message: reportFailure('PHOTO_ARCHIVE_PREPARE', err, 'Foto belum dapat dimuat lengkap. Coba lagi.').message });
+    } finally {
+      setArchivePreparing(false);
+    }
+  };
+
+  /**
+   * Mengeksekusi pengunduhan arsip foto raw (.ZIP / WinRAR) dengan nama file sesuai
+   * Tanggal + Laporan/Pelanggan + Teknisi + Tahap. Unduhan bersifat baca-saja.
+   */
+  const handleExecuteArchiveDownload = async () => {
+    if (archiveDownloading || archivePreviewEntries.length === 0) return;
+    setArchiveDownloading(true);
+    const ticket = detailSelection;
+    try {
+      const result = await downloadRawPhotosArchiveAndOffload(archiveTargetReports, {
+        offloadRawFromDb: false,
+        isCurrent: () => archiveScopeRef.current === dashboardScopeRef.current,
+      });
+
+      if (ticket && isDetailCurrent(ticket) && archiveTargetReports.some(r => r.id === ticket.id)) {
+        const refreshed = await fetchAdminReportDetail(ticket.id).catch(() => null);
+        if (refreshed) acceptDetailResult(ticket, refreshed);
+      }
+      await loadReports();
+
+      setArchiveModalOpen(false);
+      setActionBanner({
+        tone: 'success',
+        message: `Arsip ${result.archiveFilename} (${result.totalPhotosArchived} foto) dibuat. Foto asli tetap tersimpan. Periksa unduhan.`,
+      });
+    } catch (err) {
       setActionBanner({
         tone: 'error',
-        message: 'Gagal mengekspor CSV. Periksa koneksi internet Anda lalu coba lagi.',
+        message: reportFailure('PHOTO_ARCHIVE', err, 'Arsip belum dapat dibuat lengkap. Coba lagi; foto asli tidak dihapus.').message,
       });
     } finally {
-      setIsExporting(false);
+      setArchiveDownloading(false);
     }
   };
 
   const handleAdminReview = async () => {
-    if (!selectedReportId || !adminReviewNotes.trim() || isSubmittingReview) return;
+    const ticket = detailSelection;
+    const notes = adminReviewNotes.trim();
+    if (!ticket || !selectedReport || !isDetailCurrent(ticket, selectedReport.id) ||
+      !isReviewableStatus(selectedReport.status) || !notes || reviewPendingRef.current.has(reviewKey(ticket))) return;
+    reviewPendingRef.current.add(reviewKey(ticket));
     setIsSubmittingReview(true);
     try {
-      const updated = await reviewReport(selectedReportId, adminReviewNotes.trim());
-      setSelectedReport(updated);
-      setIsReviewing(false);
-      setAdminReviewNotes('');
-      await refreshSummaryAndReports();
+      const updated = await reviewReport(ticket.id, notes);
+      if (isDetailCurrent(ticket)) {
+        if (!acceptDetailResult(ticket, updated)) throw new Error('Identitas laporan tidak sesuai.');
+        setIsReviewing(false);
+        setAdminReviewNotes('');
+      }
+      if (ticket.scope === dashboardScopeRef.current) await refreshSummaryAndReports();
     } catch (err) {
-      setActionBanner({
+      if (isDetailCurrent(ticket)) setActionBanner({
         tone: 'error',
-        message: err instanceof Error ? err.message : 'Gagal menyimpan verifikasi laporan. Coba lagi.',
+        message: reportFailure('ADMIN_REVIEW', err, 'Verifikasi belum dapat dipastikan tersimpan. Muat ulang laporan sebelum mencoba lagi.').message,
       });
     } finally {
-      setIsSubmittingReview(false);
+      reviewPendingRef.current.delete(reviewKey(ticket));
+      const current = detailSelectionRef.current;
+      if (current && current.scope === ticket.scope && current.id === ticket.id &&
+          isDetailCurrent(current)) setIsSubmittingReview(false);
     }
   };
 
@@ -773,124 +1023,61 @@ export const AdminDashboard: React.FC = () => {
     roles: string[];
     keywords?: string[];
   }[] = [
-    // KHUSUS MASTER SUPER ADMIN
-    {
-      id: 'saas-companies',
-      label: 'Kelola Perusahaan & Token Superadmin',
-      shortLabel: 'Perusahaan SaaS',
-      group: 'KONSOL PLATFORM SAAS',
-      icon: <ShieldCheck size={16} />,
-      roles: ['MASTER_SUPER_ADMIN'],
-      keywords: ['perusahaan', 'tenant', 'token', 'saas'],
-    },
-
-    // GRUP 1: PENAWARAN & PELANGGAN (3 Item Terkonsolidasi)
     {
       id: 'dashboard',
-      label: isDirector ? 'Dashboard Utama & KPI' : 'Dashboard Ringkasan',
+      label: 'Dashboard',
       shortLabel: 'Dashboard',
-      group: '1. PENAWARAN & PELANGGAN',
+      group: '',
       icon: <LayoutDashboard size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN'],
-      keywords: ['operation center', 'live map', 'performance team', 'bisnis', 'kpi'],
-    },
-    {
-      id: 'quotation',
-      label: isDirector ? 'Approval & Pantau Penawaran' : 'Buat & Cek Penawaran (PH)',
-      shortLabel: isDirector ? 'Approval PH' : 'Penawaran',
-      group: '1. PENAWARAN & PELANGGAN',
-      icon: <FileText size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN', 'MARKETING'],
-      keywords: ['surat penawaran', 'ph', 'nomor surat', 'pipeline', 'approval'],
-    },
-    {
-      id: 'customers',
-      label: 'Pelanggan, Peta & Garansi Rayap',
-      shortLabel: 'Pelanggan & Garansi',
-      group: '1. PENAWARAN & PELANGGAN',
-      icon: <Users size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN', 'MARKETING'],
-      keywords: ['pelanggan', 'klien', 'kontrol rayap', 'garansi', 'pin point', 'kontrak'],
-    },
-
-    // GRUP 2: PEKERJAAN LAPANGAN (3 Item Terkonsolidasi)
-    {
-      id: 'spk-cms',
-      label: user?.role === 'INVENTORY' ? 'Lokasi & Daftar Proyek' : 'Penugasan SPK & Lokasi Proyek',
-      shortLabel: 'SPK & Proyek',
-      group: '2. PEKERJAAN LAPANGAN',
-      icon: <Briefcase size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN', 'MARKETING', 'INVENTORY'],
-      keywords: ['spk', 'perintah kerja', 'proyek', 'kalender tugas', 'heatmap', 'radius', 'tipe tugas'],
+      roles: ['ADMIN', 'SUPERADMIN'],
+      keywords: ['dashboard', 'ringkasan', 'kpi'],
     },
     {
       id: 'reports',
-      label: 'Hasil & Verifikasi Kerja',
-      shortLabel: 'Hasil & Anomali',
-      group: '2. PEKERJAAN LAPANGAN',
+      label: 'Laporan Kerja',
+      shortLabel: 'Laporan Kerja',
+      group: '',
       icon: kpi.flaggedJobs > 0 ? <ShieldAlert size={16} /> : <CheckCircle2 size={16} />,
       danger: kpi.flaggedJobs > 0,
       badge: kpi.flaggedJobs > 0 ? kpi.flaggedJobs : undefined,
-      roles: ['SUPERADMIN', 'ADMIN'],
-      keywords: ['laporan kerja', 'anomali', 'perlu dicek', 'verifikasi', 'task monitoring', 'pdf'],
+      roles: ['ADMIN', 'SUPERADMIN'],
+      keywords: ['laporan kerja', 'digital report', 'verifikasi', 'pdf'],
     },
     {
       id: 'tracking',
-      label: 'Lacak Peta & Perjalanan',
-      shortLabel: 'Peta & Rute',
-      group: '2. PEKERJAAN LAPANGAN',
+      label: 'Peta Lokasi',
+      shortLabel: 'Peta Lokasi',
+      group: '',
       icon: <MapPin size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN'],
-      keywords: ['lokasi teknisi', 'gps', 'perjalanan', 'journey', 'peta'],
-    },
-
-    // GRUP 3: STOK OBAT & KEUANGAN (2 Item Terkonsolidasi)
-    {
-      id: 'inventory',
-      label: isDirector ? 'Gudang, Tren Kimia & Untung Rugi' : 'Gudang, Alokasi & Tren Kimia',
-      shortLabel: 'Gudang & Kimia',
-      group: '3. STOK OBAT & KEUANGAN',
-      icon: <Package size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN', 'INVENTORY'],
-      keywords: ['stok obat', 'gudang', 'tren bahan kimia', 'untung rugi', 'alokasi proyek'],
+      roles: ['ADMIN', 'SUPERADMIN'],
+      keywords: ['lokasi teknisi', 'gps', 'peta'],
     },
     {
-      id: 'order-tracking',
-      label: isMarketingUser ? 'Tagihan & Performa (MoM)' : 'Keuangan, Tagihan & Performa',
-      shortLabel: 'Keuangan & MoM',
-      group: '3. STOK OBAT & KEUANGAN',
-      icon: <SlidersHorizontal size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN', 'MARKETING'],
-      keywords: ['tagihan', 'cicilan', 'termin', 'cashflow', 'pemasukan', 'performa mom'],
+      id: 'customers',
+      label: 'Pelanggan',
+      shortLabel: 'Pelanggan',
+      group: '',
+      icon: <Users size={16} />,
+      roles: ['ADMIN', 'SUPERADMIN'],
+      keywords: ['pelanggan', 'klien', 'koordinat', 'radius'],
     },
-
-    // GRUP 4: PENGATURAN (2 Item Terkonsolidasi untuk Admin/Direktur, 1 Item Profil untuk Role Lain)
     {
       id: 'approval',
-      label: 'Tim, Kinerja & Akun Staf',
-      shortLabel: 'Tim & Akun Staf',
-      group: '4. PENGATURAN',
+      label: 'Tim & Akun',
+      shortLabel: 'Tim & Akun',
+      group: '',
       icon: <UserCheck size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN'],
-      keywords: ['anggota', 'staf', 'kinerja teknisi', 'target kunjungan', 'undangan', 'live tracking'],
+      roles: ['ADMIN', 'SUPERADMIN'],
+      keywords: ['teknisi', 'anggota', 'akun', 'tim'],
     },
     {
       id: 'templates',
-      label: 'Pengaturan, Kop & Audit Sistem',
-      shortLabel: 'Pengaturan & Audit',
-      group: '4. PENGATURAN',
+      label: 'Pengaturan',
+      shortLabel: 'Pengaturan',
+      group: '',
       icon: <Settings2 size={16} />,
-      roles: ['SUPERADMIN', 'ADMIN'],
-      keywords: ['kop surat', 'ttd direktur', 'aturan poin', 'risiko', 'retensi foto', 'audit', 'profil', 'tema'],
-    },
-    {
-      id: 'profile',
-      label: 'Profil & Tema Saya',
-      shortLabel: 'Profil',
-      group: isMasterSuper ? 'KONSOL PLATFORM SAAS' : '4. PENGATURAN',
-      icon: <Palette size={16} />,
-      roles: ['MASTER_SUPER_ADMIN', 'MARKETING', 'INVENTORY'],
-      keywords: ['profil', 'tema', 'password', 'gelap', 'terang'],
+      roles: ['ADMIN', 'SUPERADMIN'],
+      keywords: ['pengaturan', 'kop', 'radius', 'profil'],
     },
   ];
 
@@ -901,7 +1088,7 @@ export const AdminDashboard: React.FC = () => {
     if (activeTab === 'anomalies') return 'reports';
     if (activeTab === 'cashflow' || activeTab === 'performa') return 'order-tracking';
     if (activeTab === 'executors') return 'approval';
-    if ((activeTab === 'risk-config' || activeTab === 'audit' || activeTab === 'profile') && isAdmin) {
+    if ((activeTab === 'risk-config' || activeTab === 'profile') && isAdmin) {
       return 'templates';
     }
     return activeTab;
@@ -924,11 +1111,7 @@ export const AdminDashboard: React.FC = () => {
       return;
     }
     if (activeTab === 'tracking') {
-      void fetchLatestLocations().then(setUserLocations);
-      return;
-    }
-    if (activeTab === 'audit') {
-      void fetchAuditLogs().then(setAuditLogs);
+      void loadTracking();
       return;
     }
     if (activeTab === 'approval') {
@@ -936,7 +1119,7 @@ export const AdminDashboard: React.FC = () => {
       return;
     }
     void refreshSummaryAndReports();
-  }, [activeTab, loadProjects, loadReports, refreshSummaryAndReports]);
+  }, [activeTab, loadProjects, loadReports, refreshSummaryAndReports, loadTracking]);
 
   // Konfigurasi kompatibilitas indikator mobile bottom navigation (dipertahankan untuk invariant showFloatingBottom = true)
   const showFloatingBottom = true;
@@ -966,21 +1149,20 @@ export const AdminDashboard: React.FC = () => {
             setCameFromDashboard(false);
             setActiveTab(id as Tab);
           }}
+          onOpenAppGuide={() => {
+            setMobileMenuOpen(false);
+            setAppGuideMode('hub');
+          }}
         />
       }
       dynamicIslandItems={showFloatingBottom ? [] : []}
       sidebarHeader={
         <div>
-          <h2 className="text-xs font-black tracking-tight text-[var(--text-primary)] leading-tight mb-0.5">
-            Field<span className="text-[var(--accent-text)]">work</span>
-          </h2>
-          <p className="text-[11px] text-[var(--text-muted)]">
-            {new Date().toLocaleDateString('id-ID', {
-              weekday: 'long',
-              day: 'numeric',
-              month: 'short',
-              year: 'numeric',
-            })}
+          <strong className="block text-sm leading-tight font-bold text-white">
+            Fieldwork
+          </strong>
+          <p className="text-[11px] text-white/75 mt-0.5">
+            PT Guci Emas Pratama
           </p>
           {isSuper && <CompanyPicker />}
         </div>
@@ -992,7 +1174,7 @@ export const AdminDashboard: React.FC = () => {
             role="status"
             className="p-4 rounded-xl border border-[var(--status-draft-border)] bg-[var(--status-draft-bg)] text-sm text-[var(--status-draft-text)]"
           >
-            Pilih perusahaan yang akan dikelola pada menu di sidebar untuk mulai melihat ringkasan operasional dan mengatur template.
+            Pilih perusahaan untuk melihat ringkasan dan pengaturan.
           </div>
         )}
 
@@ -1035,10 +1217,12 @@ export const AdminDashboard: React.FC = () => {
 
         {/* Tab Dashboard: Fokus HANYA pada Data & Visual Penting (Tanpa Tabel Panjang yang Menumpuk di Bawah) */}
         {activeTab === 'dashboard' && (
+          <>
+          {isAdmin && (isSuper ? activeCompanyId : user?.companyId) && <ClaimEventsPanel key={dashboardScope} companyId={(isSuper ? activeCompanyId : user?.companyId)!} onOpenReport={id => setSelectedReportId(id)} />}
           <OperationsAnalyticsBento
             summary={summaryData}
             quotationSummary={quotationSummary}
-            reports={reports}
+            dashboardData={dashboardDataScopeRef.current === dashboardScope ? dashboardData : null}
             projects={projects}
             executors={executors}
             quotations={quotationsList}
@@ -1054,14 +1238,7 @@ export const AdminDashboard: React.FC = () => {
             onRefresh={refreshSummaryAndReports}
             onSelectStatusFilter={handleSelectStatusFromBento}
             onUndoStatusFilter={handleUndoStatusFilter}
-            onOpenAnomaliesTab={() => {
-              setCameFromDashboard(true);
-              setActiveTab('anomalies');
-            }}
-            onOpenReportsTab={() => {
-              setCameFromDashboard(true);
-              setActiveTab('reports');
-            }}
+            onOpenReportsTab={() => handleSelectStatusFromBento('ALL')}
             onOpenExecutorsTab={() => {
               setCameFromDashboard(true);
               setActiveTab('executors');
@@ -1080,6 +1257,7 @@ export const AdminDashboard: React.FC = () => {
             }}
             onOpenReportDetail={id => setSelectedReportId(id)}
           />
+          </>
         )}
 
         {/* Non-dashboard loading & error states */}
@@ -1109,13 +1287,13 @@ export const AdminDashboard: React.FC = () => {
         )}
 
         {!isLoading && (
-          <AnimatePresence mode="wait">
+          <AnimatePresence mode="wait" initial={false}>
             <MotionDiv
               key={activeTab}
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.2 }}
+              variants={ADMIN_TAB_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
               className="space-y-4"
             >
               {(activeTab === 'reports' || activeTab === 'anomalies') && (
@@ -1140,115 +1318,151 @@ export const AdminDashboard: React.FC = () => {
                           onClick={handleUndoStatusFilter}
                           className="px-3 py-1 rounded-lg bg-[var(--bg-tertiary)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
-                          Urungkan Filter Status
+                          Pulihkan Filter Sebelumnya
                         </button>
                       )}
                     </div>
                   )}
 
-                  {/* ── 5 Kartu Status Warna Solid + Rata-Rata Durasi (Screenshot 6: Task Monitoring) ── */}
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                  {/* ── 5 Kartu Ringkasan KPI (Laporan Kerja — Fieldwork Glassmorphism & Micro-Interactions) ── */}
+                  <div data-app-tour="reports-kpi" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
                     <button
                       type="button"
                       onClick={() => {
                         setActiveTab('reports');
                         setFilters(prev => ({ ...prev, status: 'ALL' }));
                       }}
-                      className={`p-3.5 rounded-2xl text-left text-white transition-all cursor-pointer shadow-xs ${
+                      className={`kpi-card neutral group text-left cursor-pointer ${
                         activeTab === 'reports' && filters.status === 'ALL'
-                          ? 'bg-[#1e3a8a] ring-2 ring-[#3b82f6]'
-                          : 'bg-[#1e293b] hover:opacity-95'
+                          ? 'ring-2 ring-[var(--accent)]/40 border-[var(--accent)]'
+                          : ''
                       }`}
                     >
-                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-blue-200 block">SEMUA LAPORAN</span>
-                      <span className="text-2xl font-black font-mono mt-1 block">{kpi.totalJobs || reports.length}</span>
-                      <span className="text-[11px] text-slate-300 mt-0.5 block">Klik tampilkan semua</span>
+                      <div>
+                        <span>Laporan sesuai filter</span>
+                        <span className="text-[11px] font-semibold text-[#1f7a4c] dark:text-emerald-300 opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all duration-150 whitespace-nowrap shrink-0">
+                          Semua ›
+                        </span>
+                      </div>
+                      <strong className="font-mono tabular-nums tracking-tight">
+                        {matchedReportList ? totalCount : '—'}
+                      </strong>
+                      <small className="group-hover:text-[var(--text-secondary)] transition-colors duration-150">
+                        Klik untuk semua status
+                      </small>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveTab('reports');
-                        setFilters(prev => ({ ...prev, status: 'COMPLETED' }));
-                      }}
-                      className={`p-3.5 rounded-2xl text-left text-white transition-all cursor-pointer shadow-xs ${
-                        activeTab === 'reports' && filters.status === 'COMPLETED'
-                          ? 'bg-emerald-700 ring-2 ring-emerald-400'
-                          : 'bg-emerald-600 hover:opacity-95'
+                      onClick={() => applyAllPeriodStatus(FINISHED_STATUS_FILTER)}
+                      className={`kpi-card completed group text-left cursor-pointer ${
+                        activeTab === 'reports' && filters.status === FINISHED_STATUS_FILTER
+                          ? 'ring-2 ring-emerald-600/35 border-emerald-600'
+                          : ''
                       }`}
                     >
-                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-emerald-100 block">SELESAI</span>
-                      <span className="text-2xl font-black font-mono mt-1 block">{kpi.completedJobs}</span>
-                      <span className="text-[11px] text-emerald-100 mt-0.5 block">Tugas tuntas</span>
+                      <div>
+                        <span>Selesai</span>
+                        <span className="text-[11px] font-semibold text-[#1f7a4c] dark:text-emerald-300 opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all duration-150 whitespace-nowrap shrink-0">
+                          Filter ›
+                        </span>
+                      </div>
+                      <strong className="font-mono tabular-nums tracking-tight">
+                        {dashboardDataScopeRef.current === dashboardScope ? dashboardData?.completed ?? '—' : '—'}
+                      </strong>
+                      <small className="group-hover:text-[var(--text-secondary)] transition-colors duration-150">
+                        Tugas tuntas dan ditinjau · semua periode
+                      </small>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => setActiveTab('anomalies')}
-                      className={`p-3.5 rounded-2xl text-left text-white transition-all cursor-pointer shadow-xs ${
-                        activeTab === 'anomalies'
-                          ? 'bg-rose-700 ring-2 ring-rose-400'
-                          : 'bg-rose-600 hover:opacity-95'
+                      onClick={() => applyAllPeriodStatus('FLAGGED')}
+                      className={`kpi-card flagged group text-left cursor-pointer ${
+                        activeTab === 'reports' && filters.status === 'FLAGGED'
+                          ? 'ring-2 ring-rose-600/35 border-rose-600'
+                          : ''
                       }`}
                     >
-                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-rose-100 block">⚠️ PERLU DICEK / ANOMALI</span>
-                      <span className="text-2xl font-black font-mono mt-1 block">{kpi.flaggedJobs}</span>
-                      <span className="text-[11px] text-rose-100 mt-0.5 block">Risiko / Di luar radius</span>
+                      <div>
+                        <span>Perlu Dicek</span>
+                        <span className="text-[11px] font-semibold text-[#b54141] dark:text-rose-300 opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all duration-150 whitespace-nowrap shrink-0">
+                          Tinjau ›
+                        </span>
+                      </div>
+                      <strong className="font-mono tabular-nums tracking-tight">
+                        {dashboardDataScopeRef.current === dashboardScope ? dashboardData?.flagged ?? '—' : '—'}
+                      </strong>
+                      <small className="group-hover:text-[var(--text-secondary)] transition-colors duration-150">
+                        Status perlu ditinjau · semua periode
+                      </small>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveTab('reports');
-                        setFilters(prev => ({ ...prev, status: 'WORKING' }));
-                      }}
-                      className={`p-3.5 rounded-2xl text-left text-white transition-all cursor-pointer shadow-xs ${
+                      onClick={() => applyAllPeriodStatus('WORKING')}
+                      className={`kpi-card working group text-left cursor-pointer ${
                         activeTab === 'reports' && filters.status === 'WORKING'
-                          ? 'bg-amber-700 ring-2 ring-amber-400'
-                          : 'bg-amber-600 hover:opacity-95'
+                          ? 'ring-2 ring-amber-600/35 border-amber-600'
+                          : ''
                       }`}
                     >
-                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-100 block">SEDANG KERJA / TUNDA</span>
-                      <span className="text-2xl font-black font-mono mt-1 block">{kpi.workingJobs}</span>
-                      <span className="text-[11px] text-amber-100 mt-0.5 block">On-site aktif</span>
+                      <div>
+                        <span>Sedang Kerja</span>
+                        <span className="text-[11px] font-semibold text-[#b47818] dark:text-amber-300 opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all duration-150 whitespace-nowrap shrink-0">
+                          Pantau ›
+                        </span>
+                      </div>
+                      <strong className="font-mono tabular-nums tracking-tight">
+                        {dashboardDataScopeRef.current === dashboardScope ? dashboardData?.working ?? '—' : '—'}
+                      </strong>
+                      <small className="group-hover:text-[var(--text-secondary)] transition-colors duration-150">
+                        Sedang berlangsung · semua periode
+                      </small>
                     </button>
 
-                    <div className="p-3.5 rounded-2xl bg-purple-700 text-white shadow-xs col-span-2 sm:col-span-1">
-                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-purple-200 block">RATA-RATA PENGERJAAN</span>
-                      <span className="text-2xl font-black font-mono mt-1 block">{kpi.avgDurationMinutes}m</span>
-                      <span className="text-[11px] text-purple-200 mt-0.5 block">Skor Risiko Rata2: {kpi.avgRiskScore}</span>
+                    <div className="kpi-card ready col-span-2 sm:col-span-1 cursor-default">
+                      <div>
+                        <span>Rata-Rata Durasi</span>
+                        <Clock size={13} className="text-[#356c91] dark:text-sky-300 shrink-0" />
+                      </div>
+                      <strong className="font-mono tabular-nums tracking-tight">
+                        {kpi.avgDurationMinutes}m
+                      </strong>
+                      <small>
+                        Skor Risiko Rata-rata: {kpi.avgRiskScore}
+                      </small>
                     </div>
                   </div>
 
                   {activeTab === 'anomalies' && (
                     <div className="bg-[var(--status-flagged-bg)] border border-[var(--status-flagged-border)] rounded-xl p-4 mb-4">
                       <h3 className="text-sm font-bold text-[var(--status-flagged-text)] mb-1.5">
-                        Informasi &amp; Kriteria Anomali
+                        Kriteria Tinjauan
                       </h3>
                       <p className="text-xs sm:text-sm text-[var(--text-secondary)] leading-relaxed">
-                        Sistem mendeteksi sebuah penugasan sebagai <strong>Anomali</strong> apabila memenuhi salah satu dari kriteria berikut sesuai konfigurasi perusahaan:
+                        Contoh kondisi yang perlu ditinjau, sesuai data proyek dan konfigurasi perusahaan:
                       </p>
                       <ul className="list-disc list-inside text-xs sm:text-sm text-[var(--text-secondary)] mt-2 space-y-1 ml-1">
                         <li>
-                          Radius Check-In &amp; Check-Out melebihi toleransi (maks.{' '}
-                          {riskConfig?.locationDriftThresholdMeters || 200} meter).
+                          Lokasi check-in atau check-out berada di luar radius proyek.
                         </li>
                         <li>
-                          Durasi pekerjaan terlalu singkat (kurang dari{' '}
-                          {riskConfig?.shortDurationCriticalMinutes || 15} menit).
+                          Durasi kerja terlalu singkat sesuai pengaturan risiko.
                         </li>
-                        <li>Pekerjaan tidak memiliki foto progres pekerjaan atau data treatment.</li>
+                        <li>Dokumentasi atau data tindakan belum lengkap.</li>
                       </ul>
                     </div>
                   )}
 
-                  {/* Filter Bar */}
-                  <div className="clean-card p-4 sm:p-5 space-y-3.5">
-                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                      <div className="relative flex-1">
+                  {/* Filter & Action Toolbar (2 Baris Terstruktur) */}
+                  <div data-app-tour="reports-toolbar" className="clean-card p-4 sm:p-5 space-y-3 bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)]">
+                    {/* Baris 1: Pencarian Lebar di Kiri + Aksi Rekap & Unduh di Kanan */}
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="relative flex-1 min-w-[240px]">
                         <Search
-                          size={16}
-                          className="absolute left-3.5 top-3 text-[var(--text-muted)]"
+                          size={15}
+                          className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
                           aria-hidden="true"
                         />
                         <input
@@ -1257,107 +1471,21 @@ export const AdminDashboard: React.FC = () => {
                           placeholder="Cari pelaksana, nama proyek, atau alamat..."
                           value={searchInput}
                           onChange={e => setSearchInput(e.target.value)}
-                          className="w-full pl-9 pr-8 py-2 bg-[var(--bg-tertiary)] rounded-xl border border-[var(--border-subtle)] text-xs sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                          className="w-full h-9 pl-9 pr-8 bg-[var(--bg-tertiary)] rounded-lg border border-[var(--border-subtle)] text-xs sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
                         />
                         {searchInput && (
                           <button
                             type="button"
                             aria-label="Bersihkan pencarian"
                             onClick={() => setSearchInput('')}
-                            className="absolute right-3 top-2.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
                             <X size={14} aria-hidden="true" />
                           </button>
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-[var(--text-muted)] mr-1">
-                          Periode:
-                        </span>
-                        {DATE_PRESETS.map(preset => (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => setDatePreset(preset.id)}
-                            aria-pressed={datePreset === preset.id}
-                            className={`text-xs px-2.5 py-1.5 rounded-lg border font-medium transition-all cursor-pointer ${
-                              datePreset === preset.id
-                                ? 'bg-[var(--accent)] text-white border-[var(--accent)] shadow-xs'
-                                : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-tertiary)]'
-                            }`}
-                          >
-                            {preset.label}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => setShowFilterDrawer(!showFilterDrawer)}
-                          aria-expanded={showFilterDrawer}
-                          className={`inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-lg border font-semibold transition-all cursor-pointer ${
-                            showFilterDrawer
-                              ? 'bg-[var(--text-primary)] text-[var(--bg-primary)] border-[var(--text-primary)]'
-                              : 'bg-[var(--bg-tertiary)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          <span>Filter Lengkap</span>
-                        </button>
-
-                        {hasActiveReportFilters && (
-                          <button
-                            type="button"
-                            onClick={handleResetAllFilters}
-                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] font-semibold transition-colors cursor-pointer"
-                          >
-                            <span>Reset</span>
-                          </button>
-                        )}
-
-                        {previousFiltersSnapshot && !hasActiveReportFilters && (
-                          <button
-                            type="button"
-                            onClick={handleUndoResetAllFilters}
-                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border-focus)] bg-[var(--accent-glow)] text-[var(--accent-text)] font-semibold transition-colors cursor-pointer"
-                          >
-                            <span>Urungkan Reset</span>
-                          </button>
-                        )}
-
-                        <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] p-0.5 text-xs">
-                          <button
-                            type="button"
-                            onClick={() => setFilters(prev => ({ ...prev, serviceType: 'ALL' }))}
-                            className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                              filters.serviceType === 'ALL'
-                                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xs'
-                                : 'text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            Semua Layanan
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setFilters(prev => ({ ...prev, serviceType: 'GENERAL_PEST_CONTROL' }))}
-                            className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                              filters.serviceType !== 'ALL' && filters.serviceType !== 'TERMITE_CONTROL'
-                                ? 'bg-emerald-700 text-white shadow-2xs'
-                                : 'text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            Pest Control
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setFilters(prev => ({ ...prev, serviceType: 'TERMITE_CONTROL' }))}
-                            className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
-                              filters.serviceType === 'TERMITE_CONTROL'
-                                ? 'bg-purple-700 text-white shadow-2xs'
-                                : 'text-[var(--text-secondary)]'
-                            }`}
-                          >
-                            Anti Rayap
-                          </button>
-                        </div>
+                      <div className="flex flex-wrap items-center gap-2">
                         {canGenerateMonthlyRecap(user?.role) && (
                           <>
                             <button
@@ -1366,10 +1494,11 @@ export const AdminDashboard: React.FC = () => {
                                 setRecapModalMode('PCO');
                                 setShowMonthlyRecapModal(true);
                               }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition-colors cursor-pointer shadow-xs"
-                              title="Buat Laporan Rekapitulasi Pest Control & Kalkulator Permenkes No. 2 Tahun 2023 (Khusus Admin)"
+                              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors cursor-pointer"
+                              title="Buat Laporan Rekapitulasi Pest Control & Kalkulator Permenkes No. 2 Tahun 2023"
                             >
-                              Rekap Pest Control (Permenkes)
+                              <FileText size={13} className="text-[var(--text-muted)]" />
+                              <span>Rekap Pest Control</span>
                             </button>
                             <button
                               type="button"
@@ -1377,52 +1506,175 @@ export const AdminDashboard: React.FC = () => {
                                 setRecapModalMode('AR');
                                 setShowMonthlyRecapModal(true);
                               }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold transition-colors cursor-pointer shadow-xs"
-                              title="Buat Laporan Rekapitulasi Pengendalian & Monitoring Anti Rayap (Khusus Admin)"
+                              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors cursor-pointer"
+                              title="Buat Laporan Rekapitulasi Pengendalian & Monitoring Anti Rayap"
                             >
-                              Rekap Anti Rayap (AR)
+                              <FileText size={13} className="text-[var(--text-muted)]" />
+                              <span>Rekap Anti Rayap</span>
                             </button>
                           </>
                         )}
+
                         <button
                           type="button"
-                          onClick={handleExportPDF}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors btn-tactile cursor-pointer"
-                          title="Unduh Laporan (PDF)"
+                          onClick={() => void handleOpenArchiveForFilteredReports()}
+                          disabled={archivePreparing || visibleReports.length === 0}
+                          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                          title="Unduh arsip foto ZIP tanpa menghapus foto asli"
                         >
-                          Unduh PDF
+                          <Download size={13} />
+                          <span>{archivePreparing ? 'Menyiapkan Foto...' : 'Arsip Foto (ZIP)'}</span>
                         </button>
+
+                        <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] overflow-hidden divide-x divide-[var(--border-subtle)]">
+                          <button
+                            type="button"
+                            onClick={() => void handleExport('PDF')}
+                            disabled={isExporting || reportsLoading || !!reportsError}
+                            className="inline-flex items-center gap-1.5 h-9 px-3 hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors cursor-pointer"
+                            title="Unduh Laporan (PDF)"
+                          >
+                            <Download size={13} className="text-[var(--text-muted)]" />
+                            <span>PDF</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExport('EXCEL')}
+                            disabled={isExporting || reportsLoading || !!reportsError}
+                            className="inline-flex items-center gap-1.5 h-9 px-3 hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors cursor-pointer"
+                            title="Unduh Laporan (Excel)"
+                          >
+                            <span>Excel</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExport('CSV')}
+                            disabled={isExporting || reportsLoading || !!reportsError}
+                            className="inline-flex items-center gap-1.5 h-9 px-3 hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                            title="Unduh Laporan (CSV)"
+                          >
+                            <span>{isExporting ? 'Mengunduh...' : 'CSV'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Baris 2: Filter Periode + Filter Layanan + Filter Lengkap */}
+                    <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] p-0.5 text-xs">
+                          {DATE_PRESETS.map(preset => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => { setDatePreset(preset.id); setFilters(prev => ({ ...prev, startDate: undefined, endDate: undefined })); }}
+                              aria-pressed={datePreset === preset.id}
+                              className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
+                                datePreset === preset.id
+                                  ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xs'
+                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] p-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setFilters(prev => ({ ...prev, serviceType: 'ALL' }))}
+                            className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
+                              filters.serviceType === 'ALL'
+                                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xs'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            Semua Layanan
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFilters(prev => ({ ...prev, serviceType: 'GENERAL_PEST_CONTROL' }))}
+                            className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
+                              filters.serviceType !== 'ALL' && filters.serviceType !== 'TERMITE_CONTROL'
+                                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xs'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            Pest Control
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFilters(prev => ({ ...prev, serviceType: 'TERMITE_CONTROL' }))}
+                            className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer ${
+                              filters.serviceType === 'TERMITE_CONTROL'
+                                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-2xs'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            Anti Rayap
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {hasActiveReportFilters && (
+                          <button
+                            type="button"
+                            onClick={handleResetAllFilters}
+                            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] text-xs font-semibold transition-colors cursor-pointer"
+                          >
+                            <RotateCcw size={12} />
+                            <span>Reset</span>
+                          </button>
+                        )}
+
+                        {previousFiltersSnapshot && !hasActiveReportFilters && (
+                          <button
+                            type="button"
+                            onClick={handleUndoResetAllFilters}
+                            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[var(--border-focus)] bg-[var(--accent-glow)] text-[var(--accent-text)] text-xs font-semibold transition-colors cursor-pointer"
+                          >
+                            <span>Urungkan Reset</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
-                          onClick={handleExportExcel}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-semibold transition-colors btn-tactile cursor-pointer"
-                          title="Unduh Laporan (Excel)"
+                          onClick={() => setShowFilterDrawer(!showFilterDrawer)}
+                          aria-expanded={showFilterDrawer}
+                          className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
+                            showFilterDrawer
+                              ? 'bg-[var(--accent)] text-white border-[var(--accent)]'
+                              : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]'
+                          }`}
                         >
-                          Unduh Excel
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleExportCsv}
-                          disabled={isExporting}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
-                          title="Unduh Laporan (CSV)"
-                        >
-                          {isExporting ? 'Mengunduh...' : 'Unduh CSV'}
+                          <SlidersHorizontal size={12} />
+                          <span>Filter Lengkap</span>
                         </button>
                       </div>
                     </div>
 
-                    {showFilterDrawer && (
-                      <div className="pt-3 border-t border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <AnimatePresence initial={false}>
+                      {showFilterDrawer && (
+                        <motion.div
+                          key="admin-filter-drawer"
+                          variants={COLLAPSE_PANEL_VARIANTS}
+                          initial="initial"
+                          animate="animate"
+                          exit="exit"
+                          className="overflow-hidden"
+                        >
+                          <div className="pt-3 border-t border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                         <div>
                           <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                            Dari Tanggal
+                            Dibuat dari tanggal (WIB)
                           </label>
                           <input
                             type="date"
-                            value={filters.startDate ?? ''}
+                            value={effectiveFilters.startDate ?? ''}
                             onChange={e => {
-                              setFilters(prev => ({ ...prev, startDate: e.target.value }));
+                              setFilters(prev => ({ ...prev, startDate: e.target.value, endDate: effectiveFilters.endDate }));
                               setDatePreset('custom');
                             }}
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)]"
@@ -1430,13 +1682,13 @@ export const AdminDashboard: React.FC = () => {
                         </div>
                         <div>
                           <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                            Sampai Tanggal
+                            Dibuat sampai tanggal (WIB)
                           </label>
                           <input
                             type="date"
-                            value={filters.endDate ?? ''}
+                            value={effectiveFilters.endDate ?? ''}
                             onChange={e => {
-                              setFilters(prev => ({ ...prev, endDate: e.target.value }));
+                              setFilters(prev => ({ ...prev, endDate: e.target.value, startDate: effectiveFilters.startDate }));
                               setDatePreset('custom');
                             }}
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)]"
@@ -1444,7 +1696,7 @@ export const AdminDashboard: React.FC = () => {
                         </div>
                         <div>
                           <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                            Rentang Jam Check-In
+                            Rentang jam check-in (WIB)
                           </label>
                           <div className="flex items-center gap-1">
                             <input
@@ -1523,6 +1775,7 @@ export const AdminDashboard: React.FC = () => {
                             onChange={e => setFilters(prev => ({ ...prev, status: e.target.value }))}
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-primary)]"
                           >
+                            <option value={FINISHED_STATUS_FILTER}>Selesai (termasuk ditinjau)</option>
                             {STATUS_OPTIONS.map(o => (
                               <option key={o.value} value={o.value}>
                                 {o.label}
@@ -1546,8 +1799,10 @@ export const AdminDashboard: React.FC = () => {
                             ))}
                           </select>
                         </div>
-                      </div>
-                    )}
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
                   </div>
 
                   {/* Reports Error State */}
@@ -1568,7 +1823,7 @@ export const AdminDashboard: React.FC = () => {
                   )}
 
                   {/* Desktop Table */}
-                  <div className="hidden md:block clean-card bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+                  <div data-app-tour="reports-table" className="hidden md:block clean-card bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs text-[var(--text-secondary)] min-w-[960px]">
                         <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] text-[var(--text-muted)] font-bold uppercase tracking-wider text-[11px]">
@@ -1599,7 +1854,7 @@ export const AdminDashboard: React.FC = () => {
                               <td colSpan={10} className="text-center py-10 text-[var(--text-muted)]">
                                 <div className="space-y-2">
                                   <p className="text-sm font-medium text-[var(--text-secondary)]">
-                                    Tidak ada laporan yang sesuai dengan filter saat ini.
+                                    Tidak ada laporan yang sesuai dengan filter.
                                   </p>
                                   {hasActiveReportFilters && (
                                     <button
@@ -1711,7 +1966,7 @@ export const AdminDashboard: React.FC = () => {
                                     </span>
                                   </td>
                                   <td className="px-4 py-3 text-center whitespace-nowrap">
-                                    <RiskBadge level={report.riskLevel} score={report.riskScore} size="sm" />
+                                    <RiskBadge level={report.riskLevel} score={report.riskScore} status={report.status} size="sm" />
                                   </td>
                                   <td className="px-4 py-3 text-right whitespace-nowrap">
                                     <button
@@ -1767,7 +2022,7 @@ export const AdminDashboard: React.FC = () => {
                                 >
                                   {statusMeta.label}
                                 </span>
-                                <RiskBadge level={report.riskLevel} score={report.riskScore} size="sm" />
+                                <RiskBadge level={report.riskLevel} score={report.riskScore} status={report.status} size="sm" />
                               </div>
                               <span className="text-xs font-mono tabular-nums text-[var(--text-muted)]">
                                 {new Date(report.createdAt).toLocaleDateString('id-ID')}
@@ -1862,7 +2117,7 @@ export const AdminDashboard: React.FC = () => {
               )}
 
               {(activeTab === 'projects' || activeTab === 'spk-cms') && (
-                <div className="space-y-5">
+                <div data-app-tour="spk-workspace" className="space-y-5">
                   {/* Unified Sub-Tab Bar: SPK | Lokasi & Daftar Proyek | Pengaturan Radius Geofence */}
                   <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-card)] p-2 rounded-2xl border border-[var(--border-subtle)]">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1902,13 +2157,13 @@ export const AdminDashboard: React.FC = () => {
                         <div className="clean-card p-4 sm:p-5 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-2xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                           <div className="space-y-1">
                             <span className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--accent-text)] block">
-                              PENGATURAN RADIUS GEOFENCE TUGAS LAPANGAN
+                              RADIUS LOKASI TUGAS
                             </span>
                             <h3 className="text-sm font-extrabold text-[var(--text-primary)]">
-                              Atur Besar Radius Check-In Teknisi (Sekarang: <span className="font-mono text-[var(--accent-text)]">{defaultGeofenceRadius} Meter</span>)
+                              Atur Radius Check-in (Sekarang: <span className="font-mono text-[var(--accent-text)]">{defaultGeofenceRadius} Meter</span>)
                             </h3>
                             <p className="text-xs text-[var(--text-secondary)]">
-                              Menentukan batas toleransi jarak GPS saat teknisi mengambil foto Check-In &amp; Check-Out di lokasi proyek
+                              Batas jarak dari titik proyek. Bukti di luar radius masuk tinjauan.
                             </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
@@ -1946,7 +2201,7 @@ export const AdminDashboard: React.FC = () => {
                       <input
                         type="text"
                         aria-label="Cari proyek, klien, alamat, pelaksana"
-                        placeholder="Cari proyek, klien, alamat, pelaksana..."
+                        placeholder="Cari proyek, pelanggan, alamat, atau teknisi..."
                         className="w-full pl-9 pr-4 py-2 bg-[var(--bg-primary)] border border-[var(--border-subtle)] rounded-lg text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
                         value={projectSearch}
                         onChange={e => setProjectSearch(e.target.value)}
@@ -1979,7 +2234,7 @@ export const AdminDashboard: React.FC = () => {
 
                   {projects.length === 0 ? (
                     <div className="text-center py-10 bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] border-dashed text-[var(--text-muted)] text-sm font-semibold">
-                      Tidak ada proyek yang sesuai dengan pencarian Anda.
+                      Proyek tidak ditemukan.
                     </div>
                   ) : (
                     <>
@@ -2124,418 +2379,358 @@ export const AdminDashboard: React.FC = () => {
             </div>
           )}
 
-          {(activeTab === 'executors' || activeTab === 'approval') && (
-                <div className="space-y-4">
-                  {/* Unified Sub-Tab Bar: Tim, Kinerja, Target Kunjungan & Akun Staf (Screenshots 10, 11, 12) */}
-                  <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-card)] p-2 rounded-2xl border border-[var(--border-subtle)]">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('approval')}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                        activeTab === 'approval'
-                          ? 'bg-[var(--accent)] text-white shadow-2xs'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]'
-                      }`}
-                    >
-                      Direktori &amp; Kelola Akun Staf
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('executors')}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                        activeTab === 'executors'
-                          ? 'bg-[var(--accent)] text-white shadow-2xs'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]'
-                      }`}
-                    >
-                      🎯 Kinerja, Target Kunjungan &amp; Pengaturan Tracking ({executors.length})
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {activeTab === 'executors' && (
-                <div className="space-y-5">
-                <div className="clean-card bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs text-[var(--text-secondary)] min-w-[700px]">
-                      <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] text-[var(--text-muted)] font-bold uppercase tracking-wider text-[11px]">
-                        <tr>
-                          <th className="px-4 py-3">Nama</th>
-                          <th className="px-4 py-3">NIP</th>
-                          <th className="px-4 py-3 text-center">Total Pekerjaan</th>
-                          <th className="px-4 py-3 text-center">Selesai</th>
-                          <th className="px-4 py-3 text-center">Risiko Tinggi</th>
-                          <th className="px-4 py-3 text-center">Rata-rata Durasi</th>
-                          <th className="px-4 py-3 text-center">Target Kunjungan</th>
-                          <th className="px-4 py-3 text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-subtle)]">
-                        {executors.map(ex => (
-                          <tr key={ex.id} className="row-fade-in hover:bg-[var(--bg-tertiary)]/80">
-                            <td className="px-4 py-3">
-                              <span className="font-bold text-[var(--text-primary)] block">{ex.name}</span>
-                              <span className="text-xs text-[var(--text-muted)]">{ex.email}</span>
-                            </td>
-                            <td className="px-4 py-3 font-mono">{ex.nip || '-'}</td>
-                            <td className="px-4 py-3 text-center font-mono tabular-nums">{ex.totalJobs}</td>
-                            <td className="px-4 py-3 text-center font-mono tabular-nums text-[var(--status-completed-text)]">
-                              {ex.completedJobs}
-                            </td>
-                            <td className="px-4 py-3 text-center font-mono tabular-nums text-[var(--status-flagged-text)]">
-                              {ex.highRiskJobs}
-                            </td>
-                            <td className="px-4 py-3 text-center font-mono tabular-nums">
-                              {ex.avgDurationMinutes} menit
-                            </td>
-                            <td className="px-4 py-3 text-center font-mono font-bold text-[var(--text-primary)]">
-                              {ex.completedJobs}/{visitTargets[ex.id] ?? 10}
-                            </td>
-                            <td className="px-4 py-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const nextTarget = ((visitTargets[ex.id] ?? 10) % 30) + 5;
-                                  setVisitTargets(prev => ({ ...prev, [ex.id]: nextTarget }));
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-[#3b82f6] hover:bg-blue-600 text-white text-[11px] font-bold cursor-pointer"
-                              >
-                                Target Kunjungan ({visitTargets[ex.id] ?? 10})
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                {/* Pengaturan Anggota: Live Tracking & Area Tracking (Screenshot 12: beta.jarivis.com/member/setting) */}
-                  <div className="clean-card bg-[var(--bg-card)] p-5 rounded-xl border border-[var(--border-subtle)] grid grid-cols-1 md:grid-cols-12 gap-5">
-                    <div className="md:col-span-4 space-y-2 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] pb-4 md:pb-0 md:pr-4">
-                      <div className="p-3 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] flex items-center justify-between text-xs">
-                        <span className="font-bold text-[var(--text-primary)]">Live Tracking Anggota</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${liveTrackingEnabled ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-200 text-slate-600'}`}>
-                          {liveTrackingEnabled ? 'Aktif' : 'Tidak Aktif'}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] flex items-center justify-between text-xs">
-                        <span className="font-bold text-[var(--text-primary)]">Master Feedback Klien</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${masterFeedbackEnabled ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-200 text-slate-600'}`}>
-                          {masterFeedbackEnabled ? 'Aktif' : 'Tidak Aktif'}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="md:col-span-8 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <h4 className="text-sm font-bold text-[var(--text-primary)]">Pengaturan Live Tracking &amp; Daftar Area</h4>
-                          <p className="text-xs text-[var(--text-secondary)]">Untuk melacak pergerakan anggota teknisi secara realtime di area kerja</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setLiveTrackingEnabled(v => !v)}
-                          className={`px-3 py-1.5 rounded-full text-xs font-bold cursor-pointer ${
-                            liveTrackingEnabled ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
-                          }`}
-                        >
-                          {liveTrackingEnabled ? 'Live Tracking: ON' : 'Live Tracking: OFF'}
-                        </button>
-                      </div>
-
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="text"
-                          value={newTrackingAreaName}
-                          onChange={e => setNewTrackingAreaName(e.target.value)}
-                          placeholder="Nama area live tracking baru..."
-                          className="flex-1 px-3 py-2 text-xs rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--text-primary)]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!newTrackingAreaName.trim()) return;
-                            setLiveTrackingAreas(prev => [
-                              ...prev,
-                              { id: `area-${Date.now()}`, name: newTrackingAreaName.trim(), radiusMeters: defaultGeofenceRadius },
-                            ]);
-                            setNewTrackingAreaName('');
-                          }}
-                          className="px-3.5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-bold cursor-pointer shrink-0"
-                        >
-                          + Tambah Area Live Tracking
-                        </button>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        {liveTrackingAreas.map(a => (
-                          <div key={a.id} className="p-2.5 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] flex items-center justify-between text-xs">
-                            <span className="font-semibold text-[var(--text-primary)]">{a.name}</span>
-                            <span className="font-mono text-[var(--text-muted)]">Radius: {a.radiusMeters}m</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-
               {activeTab === 'tracking' && (
                 <div className="space-y-4">
-                  {/* Header Switcher: Lokasi Terkini (Live) vs Riwayat Perjalanan (Journey) — Screenshots 13 & 14 */}
-                  <div className="clean-card p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  {/* Header Switcher: Posisi Saat Ini vs Riwayat Rute (Tanpa ikon dekoratif) */}
+                  <div data-app-tour="tracking-mode-switcher" className="clean-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)]">
                     <div>
-                      <h3 className="text-sm sm:text-base font-extrabold text-[var(--text-primary)]">
-                        Pelacakan Lokasi Terkini &amp; Riwayat Perjalanan Teknisi
+                      <h3 className="text-sm sm:text-base font-bold text-[var(--text-primary)]">
+                        Posisi Teknisi dan Riwayat Lokasi
                       </h3>
-                      <p className="text-xs text-[var(--text-secondary)]">
-                        Pilih anggota di daftar samping untuk memantau titik posisi terakhir atau memutar jalur perjalanan
+                      <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        {trackingMode === 'live'
+                          ? 'Menampilkan titik posisi GPS terakhir teknisi dan lokasi pelanggan saat ini.'
+                          : 'Menampilkan urutan check-in yang tercatat hari ini (WIB), bukan rekaman GPS perjalanan kontinu.'}
                       </p>
                     </div>
-                    <div className="flex items-center gap-1.5 bg-[var(--bg-tertiary)] p-1 rounded-xl border border-[var(--border-subtle)]">
+                    <div className="inline-flex items-center gap-1 bg-[var(--bg-tertiary)] p-1 rounded-lg border border-[var(--border-subtle)] self-start sm:self-center shrink-0">
                       <button
                         type="button"
                         onClick={() => setTrackingMode('live')}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                        className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                           trackingMode === 'live'
                             ? 'bg-[var(--accent)] text-white shadow-2xs'
                             : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        Lokasi Terkini (Live)
+                        Posisi Saat Ini
                       </button>
                       <button
                         type="button"
                         onClick={() => setTrackingMode('journey')}
-                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                        className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                           trackingMode === 'journey'
                             ? 'bg-[var(--accent)] text-white shadow-2xs'
                             : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         }`}
                       >
-                        🛣️ Riwayat Perjalanan (Journey)
+                        Riwayat Rute
                       </button>
                     </div>
                   </div>
 
-                  {/* 3 Kartu Indikator Keaktifan Lokasi (Screenshot 13: beta.jarivis.com/tracking/location) */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {trackingError?.key === trackingKey ? (
+                    <div role="alert" className="clean-card p-4 text-sm text-[var(--text-primary)]">
+                      {trackingError.message}
+                      <button type="button" onClick={() => void loadTracking()} className="ml-3 font-semibold text-[var(--accent-text)] hover:underline">Coba lagi</button>
+                    </div>
+                  ) : !trackingData || trackingLoading ? (
+                    <div role="status" className="clean-card p-4 text-sm text-[var(--text-secondary)]">Memuat data pelacakan...</div>
+                  ) : (
+                    <>
+                  {trackingMode === 'live' && (
+                  <div data-app-tour="tracking-activity-cards" className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     {(() => {
-                      const nowMs = Date.now();
-                      const active10m = userLocations.filter(l => (nowMs - new Date(l.trackedAt).getTime()) <= 10 * 60_000).length;
-                      const active60m = userLocations.filter(l => {
-                        const diff = nowMs - new Date(l.trackedAt).getTime();
-                        return diff > 10 * 60_000 && diff <= 60 * 60_000;
-                      }).length;
-                      const activeOver60m = Math.max(0, Math.max(userLocations.length, executors.length) - active10m - active60m);
-                      return (
-                        <>
-                          <div className="clean-card p-4 flex items-center justify-between border-l-4 border-l-emerald-500">
-                            <div>
-                              <span className="text-2xl font-black font-mono text-[var(--text-primary)] block">{active10m}</span>
-                              <span className="text-xs text-[var(--text-secondary)]">Terakhir aktif dalam 10 menit</span>
-                            </div>
-                            <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center font-bold">⏱</span>
+                      const now = new Date();
+                      const freshness = trackingData.members.map(member => trackingFreshness(member, userLocations.find(l => l.userId === member.id), now));
+                      const active10m = freshness.filter(status => status === 'RECENT').length;
+                      const active60m = freshness.filter(status => status === 'WITHIN_HOUR').length;
+                      const withoutRecentGps = freshness.length - active10m - active60m;
+                      const cards = [
+                        { label: 'GPS Terbaru', count: active10m, description: 'Titik valid ≤ 10 menit lalu', dot: 'bg-emerald-500' },
+                        { label: 'GPS 10–60 Menit', count: active60m, description: 'Titik valid lebih dari 10 hingga 60 menit lalu', dot: 'bg-blue-500' },
+                        { label: 'Tidak Ada GPS Baru', count: withoutRecentGps, description: 'Titik lama, belum ada GPS, atau akun nonaktif', dot: 'bg-amber-500' },
+                      ];
+                      return cards.map(card => (
+                        <div key={card.label} className="clean-card p-4 bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">{card.label}</span>
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${card.dot}`} />
                           </div>
-                          <div className="clean-card p-4 flex items-center justify-between border-l-4 border-l-[#3b82f6]">
-                            <div>
-                              <span className="text-2xl font-black font-mono text-[var(--text-primary)] block">{active60m}</span>
-                              <span className="text-xs text-[var(--text-secondary)]">Aktif kurang dari 60 menit</span>
-                            </div>
-                            <span className="w-9 h-9 rounded-xl bg-[#3b82f6]/15 text-[#60a5fa] flex items-center justify-center font-bold">⏲</span>
-                          </div>
-                          <div className="clean-card p-4 flex items-center justify-between border-l-4 border-l-amber-500">
-                            <div>
-                              <span className="text-2xl font-black font-mono text-[var(--text-primary)] block">{activeOver60m}</span>
-                              <span className="text-xs text-[var(--text-secondary)]">Aktif &gt; 60 menit / Standby</span>
-                            </div>
-                            <span className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center font-bold">↺</span>
-                          </div>
-                        </>
-                      );
+                          <span className="text-2xl font-bold font-mono text-[var(--text-primary)] mt-1.5 block">{card.count}</span>
+                          <span className="text-xs text-[var(--text-secondary)] mt-0.5 block">{card.description}</span>
+                        </div>
+                      ));
                     })()}
                   </div>
-
-                  {/* Split Layout: Daftar Anggota di Kiri + Peta Interaktif di Kanan (Screenshots 13 & 14) */}
-                  <div className="clean-card bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden p-4 space-y-4">
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                      <div className="lg:col-span-4 flex flex-col gap-2.5 max-h-[420px]">
-                        <input
-                          type="text"
-                          value={trackingMemberSearch}
-                          onChange={e => setTrackingMemberSearch(e.target.value)}
-                          placeholder="Cari anggota teknisi..."
-                          className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] text-xs text-[var(--text-primary)]"
-                        />
-                        <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-                          {executors
-                            .filter(ex => !trackingMemberSearch.trim() || ex.name.toLowerCase().includes(trackingMemberSearch.toLowerCase()))
-                            .map(ex => {
-                              const loc = userLocations.find(l => l.userId === ex.id);
-                              const isSel = selectedTrackingUserId === ex.id;
-                              return (
-                                <button
-                                  key={ex.id}
-                                  type="button"
-                                  onClick={() => setSelectedTrackingUserId(isSel ? null : ex.id)}
-                                  className={`w-full p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                                    isSel
-                                      ? 'border-[var(--accent)] bg-[var(--accent-glow)]'
-                                      : 'border-[var(--border-subtle)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-tertiary)]'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-2.5 min-w-0">
-                                      <span className="w-8 h-8 rounded-full bg-[var(--accent)] text-white text-xs font-bold flex items-center justify-center shrink-0">
-                                        {ex.name.slice(0, 2).toUpperCase()}
-                                      </span>
-                                      <div className="min-w-0">
-                                        <p className="text-xs font-bold text-[var(--text-primary)] truncate">{ex.name}</p>
-                                        <p className="text-[10.5px] font-semibold text-emerald-600 uppercase">
-                                          {loc ? (trackingMode === 'journey' ? 'RUTE TERSEDIA' : 'CHECK IN / AUTO UPDATE') : 'STANDBY'}
-                                        </p>
-                                      </div>
-                                    </div>
-                                    <span className="px-2 py-0.5 rounded bg-[#1e3a8a]/20 text-[#3b82f6] text-[10px] font-mono font-bold shrink-0">
-                                      {loc ? new Date(loc.trackedAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' }) : 'Hari Ini'}
-                                    </span>
-                                  </div>
-                                </button>
-                              );
-                            })}
-                        </div>
-                      </div>
-
-                      <div className="lg:col-span-8">
-                  <div className="mb-6 rounded-xl overflow-hidden border border-[var(--border-subtle)] shadow-sm">
-                    <AllProjectsMap
-                      projects={projects.filter(p => !p.lockedAt)}
-                      userLocations={userLocations}
-                      height="400px"
-                    />
-                  </div>
-
-                      </div>
-                    </div>
-
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="font-bold text-sm text-[var(--text-primary)]">
-                      Lokasi Pelaksana Terbaru (Pelacakan GPS)
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={() => fetchLatestLocations().then(setUserLocations)}
-                      className="text-xs flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--accent-text)] cursor-pointer"
-                    >
-                      <RefreshCw size={14} aria-hidden="true" /> Muat ulang lokasi
-                    </button>
-                  </div>
-                  {userLocations.length === 0 ? (
-                    <div className="py-8 text-center text-xs text-[var(--text-muted)]">
-                      Belum ada data lokasi pelaksana yang tercatat.
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs text-[var(--text-secondary)]">
-                        <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] text-[var(--text-muted)] font-bold uppercase tracking-wider text-[11px]">
-                          <tr>
-                            <th className="px-4 py-3">Nama Pelaksana</th>
-                            <th className="px-4 py-3">Update Terakhir</th>
-                            <th className="px-4 py-3">Latitude</th>
-                            <th className="px-4 py-3">Longitude</th>
-                            <th className="px-4 py-3">Akurasi</th>
-                            <th className="px-4 py-3 text-center">Tindakan</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[var(--border-subtle)]">
-                          {userLocations.map(loc => (
-                            <tr key={loc.userId} className="row-fade-in hover:bg-[var(--bg-tertiary)]/50">
-                              <td className="px-4 py-3 font-semibold text-[var(--text-primary)]">{loc.userName}</td>
-                              <td className="px-4 py-3">{new Date(loc.trackedAt).toLocaleString('id-ID')}</td>
-                              <td className="px-4 py-3 font-mono">{loc.latitude}</td>
-                              <td className="px-4 py-3 font-mono">{loc.longitude}</td>
-                              <td className="px-4 py-3 font-mono">
-                                {loc.accuracy != null ? `±${Math.round(loc.accuracy)}m` : '-'}
-                              </td>
-                              <td className="px-4 py-3 text-center">
-                                <a
-                                  href={`https://www.google.com/maps/search/?api=1&query=${loc.latitude},${loc.longitude}`}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="text-xs font-semibold text-[var(--status-completed-text)] bg-[var(--status-completed-bg)] px-3 py-1.5 rounded-lg border border-[var(--status-completed-border)] transition-opacity hover:opacity-90 inline-block"
-                                >
-                                  Buka di Maps
-                                </a>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
                   )}
-                  </div>
-                </div>
-              )}
 
-              {activeTab === 'audit' && (
-                <div className="clean-card bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden p-4">
-                  <h3 className="font-bold text-sm text-[var(--text-primary)] mb-3">
-                    Histori &amp; Rekam Jejak Audit Sistem
-                  </h3>
-                  {auditLogs === null ? (
-                    <div className="py-8 text-center text-xs text-[var(--text-muted)]">Memuat...</div>
-                  ) : (
-                    <div className="space-y-3">
-                      {auditLogs.map(log => (
-                        <div
-                          key={log.id}
-                          className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] flex items-start justify-between gap-3 text-xs"
-                        >
-                          <div>
-                            <div className="flex items-center gap-2 mb-1 flex-wrap">
-                              <span className="font-bold text-[var(--text-primary)]">{log.userName}</span>
-                              <span className="text-[11px] font-bold px-1.5 py-0.2 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                                {log.userRole}
+                  {/* Split Layout: Daftar Teknisi di Kiri + Peta Interaktif di Kanan */}
+                  {(() => {
+                    const combinedMembers = trackingData.members
+                      .map(member => ({ ...member, loc: userLocations.find(l => l.userId === member.id) }))
+                      .filter(m => !trackingMemberSearch.trim() || m.name.toLowerCase().includes(trackingMemberSearch.trim().toLowerCase()));
+                    const journeyStops = trackingData.journeyStops;
+                    const visibleJourneyStops = selectedTrackingUserId
+                      ? journeyStops.filter(s => s.userId === selectedTrackingUserId)
+                      : journeyStops;
+                    const visibleLocations = selectedTrackingUserId
+                      ? userLocations.filter(l => l.userId === selectedTrackingUserId)
+                      : userLocations;
+
+                    return (
+                      <div data-app-tour="tracking-map-panel" className="clean-card bg-[var(--bg-card)] rounded-xl border border-[var(--border-subtle)] overflow-hidden p-4 space-y-4">
+                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                          <div className="lg:col-span-4 flex flex-col gap-2.5 max-h-[420px]">
+                            <div className="flex items-center justify-between">
+                              <span className="text-xs font-bold text-[var(--text-primary)]">
+                                Pilih Teknisi ({combinedMembers.length})
                               </span>
-                              <span className="font-mono text-[11px] text-[var(--status-completed-text)] bg-[var(--status-completed-bg)] px-1.5 py-0.2 rounded font-semibold">
-                                {log.action}
-                              </span>
+                              {selectedTrackingUserId && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedTrackingUserId(null)}
+                                  className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline cursor-pointer"
+                                >
+                                  Tampilkan Semua
+                                </button>
+                              )}
                             </div>
-                            <p className="text-[var(--text-secondary)]">{log.details}</p>
+                            <input
+                              type="text"
+                              value={trackingMemberSearch}
+                              onChange={e => setTrackingMemberSearch(e.target.value)}
+                              placeholder="Cari nama teknisi..."
+                              className="w-full h-9 px-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] text-xs text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                            />
+                            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                              {combinedMembers.length === 0 ? (
+                                <div className="py-6 text-center text-xs text-[var(--text-muted)]">
+                                  Teknisi tidak ditemukan.
+                                </div>
+                              ) : (
+                                combinedMembers.map(member => {
+                                  const loc = member.loc;
+                                  const isSel = selectedTrackingUserId === member.id;
+                                  const stopCount = journeyStops.filter(s => s.userId === member.id).length;
+                                  const freshness = trackingFreshness(member, loc);
+                                  const gpsLabel = freshness === 'RECENT' ? 'GPS terbaru'
+                                    : freshness === 'WITHIN_HOUR' ? 'GPS 10–60 menit lalu'
+                                    : freshness === 'STALE' ? 'GPS lama (>1 jam)'
+                                    : freshness === 'INACTIVE' ? 'Akun nonaktif' : 'Belum ada titik GPS yang dapat diakses';
+                                  return (
+                                    <button
+                                      key={member.id}
+                                      type="button"
+                                      onClick={() => setSelectedTrackingUserId(isSel ? null : member.id)}
+                                      className={`w-full p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                                        isSel
+                                          ? 'border-[var(--accent)] ring-1 ring-[var(--accent)] bg-[var(--accent-glow)]/20'
+                                          : 'border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)]'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                          <span className="w-8 h-8 rounded-full bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] text-[var(--text-primary)] text-xs font-bold flex items-center justify-center shrink-0">
+                                            {member.name.slice(0, 2).toUpperCase()}
+                                          </span>
+                                          <div className="min-w-0">
+                                            <p className="text-xs font-bold text-[var(--text-primary)] truncate">
+                                              {member.name}
+                                            </p>
+                                            <p className="text-[11px] text-[var(--text-secondary)]">
+                                              {trackingMode === 'journey'
+                                                ? `${stopCount} titik check-in tercatat${member.isActive ? '' : ' • Akun nonaktif'}`
+                                                : loc
+                                                  ? `${gpsLabel} • ${loc.accuracy != null ? `±${Math.round(loc.accuracy)}m` : 'Akurasi tidak diketahui'}`
+                                                  : gpsLabel}
+                                            </p>
+                                          </div>
+                                        </div>
+                                        <span className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] text-[var(--text-secondary)] text-[10px] font-mono font-semibold shrink-0">
+                                          {trackingMode === 'live' ? (loc ? `${trackingClock(loc.trackedAt)} WIB` : '—') : '—'}
+                                        </span>
+                                      </div>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
                           </div>
-                          <span className="text-xs text-[var(--text-muted)] font-mono whitespace-nowrap">
-                            {new Date(log.createdAt).toLocaleTimeString('id-ID')} WIB
-                          </span>
+
+                          <div className="lg:col-span-8">
+                            <div className="rounded-xl overflow-hidden border border-[var(--border-subtle)] shadow-2xs">
+                              {trackingMode === 'journey' && visibleJourneyStops.length === 0 ? (
+                                <div className="h-[400px] flex items-center justify-center p-4 text-center text-xs text-[var(--text-muted)]">
+                                  Belum ada titik check-in tercatat hari ini untuk teknisi yang dipilih.
+                                </div>
+                              ) : (
+                              <AllProjectsMap
+                                projects={projects.filter(p => !p.lockedAt)}
+                                userLocations={userLocations}
+                                height="400px"
+                                mode={trackingMode}
+                                selectedUserId={selectedTrackingUserId}
+                                journeyStops={journeyStops}
+                              />
+                              )}
+                            </div>
+                          </div>
                         </div>
-                      ))}
-                    </div>
+
+                        {/* Tabel Bawah: Menyesuaikan Mode Posisi Saat Ini vs Riwayat Rute */}
+                        {trackingMode === 'journey' ? (
+                          <div className="pt-2">
+                            <div className="flex items-center justify-between mb-3">
+                              <div>
+                                <h3 className="font-bold text-sm text-[var(--text-primary)]">
+                                  Urutan Riwayat Kunjungan &amp; Rute Teknisi
+                                </h3>
+                                <p className="text-xs text-[var(--text-muted)]">
+                                  Check-in dengan koordinat tercatat pada {trackingData.date} (WIB), termasuk laporan yang perlu ditinjau. Garis putus-putus menghubungkan check-in dengan ID pelaku tercatat, bukan jalur GPS aktual.
+                                </p>
+                              </div>
+                            </div>
+                            {visibleJourneyStops.length === 0 ? (
+                              <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+                                Belum ada riwayat titik kunjungan untuk teknisi yang dipilih.
+                              </div>
+                            ) : (
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs text-[var(--text-secondary)]">
+                                  <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] text-[var(--text-muted)] font-bold uppercase tracking-wider text-[11px]">
+                                    <tr>
+                                      <th className="px-4 py-3">Urutan</th>
+                                      <th className="px-4 py-3">Teknisi / Penanggung jawab</th>
+                                      <th className="px-4 py-3">Lokasi Check-in</th>
+                                      <th className="px-4 py-3">Jam</th>
+                                      <th className="px-4 py-3">Status</th>
+                                      <th className="px-4 py-3 text-right">Peta</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                                    {visibleJourneyStops.map(stop => (
+                                      <tr key={stop.id} className="hover:bg-[var(--bg-tertiary)]/50">
+                                        <td className="px-4 py-3 font-mono font-bold text-[var(--text-primary)]">
+                                          Titik #{stop.order}
+                                        </td>
+                                        <td className="px-4 py-3 font-semibold text-[var(--text-primary)]">
+                                          {stop.userName}
+                                          {stop.attribution === 'REPORT_OWNER' && (
+                                            <span className="block text-[10px] font-normal text-[var(--text-muted)]">Pemilik laporan; pelaku check-in tidak tercatat</span>
+                                          )}
+                                        </td>
+                                        <td className="px-4 py-3">
+                                          <span className="font-semibold text-[var(--text-primary)] block">
+                                            {stop.projectName}
+                                          </span>
+                                          <span className="text-[11px] text-[var(--text-muted)]">{stop.clientName}</span>
+                                        </td>
+                                        <td className="px-4 py-3 font-mono">{stop.timeLabel} WIB</td>
+                                        <td className="px-4 py-3">
+                                          <span className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] text-[11px] font-semibold text-[var(--text-primary)]">
+                                            {stop.statusLabel}
+                                          </span>
+                                        </td>
+                                        <td className="px-4 py-3 text-right">
+                                          <a
+                                            href={`https://www.google.com/maps/search/?api=1&query=${stop.latitude},${stop.longitude}`}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="text-xs font-semibold text-[var(--text-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] transition-colors inline-block"
+                                          >
+                                            Buka di Maps
+                                          </a>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="pt-2">
+                            <div className="flex items-center justify-between mb-3">
+                              <div>
+                                <h3 className="font-bold text-sm text-[var(--text-primary)]">
+                                  Daftar Posisi Saat Ini
+                                </h3>
+                                <p className="text-xs text-[var(--text-muted)]">
+                                  Koordinat GPS terakhir yang dikirim dari perangkat masing-masing teknisi
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void loadTracking()}
+                                className="text-xs flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)] font-semibold cursor-pointer"
+                              >
+                                <RefreshCw size={13} aria-hidden="true" /> Perbarui Posisi
+                              </button>
+                            </div>
+                            {visibleLocations.length === 0 ? (
+                              <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+                                Belum ada data lokasi teknisi yang dapat ditampilkan.
+                              </div>
+                            ) : (
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs text-[var(--text-secondary)]">
+                                  <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] text-[var(--text-muted)] font-bold uppercase tracking-wider text-[11px]">
+                                    <tr>
+                                      <th className="px-4 py-3">Nama Teknisi</th>
+                                      <th className="px-4 py-3">Waktu Update</th>
+                                      <th className="px-4 py-3">Koordinat (Lat, Lng)</th>
+                                      <th className="px-4 py-3">Akurasi GPS</th>
+                                      <th className="px-4 py-3 text-right">Peta</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                                    {visibleLocations.map(loc => (
+                                      <tr key={loc.userId} className="row-fade-in hover:bg-[var(--bg-tertiary)]/50">
+                                        <td className="px-4 py-3 font-semibold text-[var(--text-primary)]">{loc.userName}</td>
+                                        <td className="px-4 py-3">{new Date(loc.trackedAt).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB'}</td>
+                                        <td className="px-4 py-3 font-mono">
+                                          {loc.latitude}, {loc.longitude}
+                                        </td>
+                                        <td className="px-4 py-3 font-mono">
+                                          {loc.accuracy != null ? `±${Math.round(loc.accuracy)} meter` : '-'}
+                                        </td>
+                                        <td className="px-4 py-3 text-right">
+                                          <a
+                                            href={`https://www.google.com/maps/search/?api=1&query=${loc.latitude},${loc.longitude}`}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            className="text-xs font-semibold text-[var(--text-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] transition-colors inline-block"
+                                          >
+                                            Buka di Maps
+                                          </a>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                    </>
                   )}
                 </div>
               )}
 
               {activeTab === 'approval' && (
                 <div className="clean-card p-5 sm:p-6 lg:p-7 space-y-6">
-                  {/* Header Halaman */}
+                  {/* Header Halaman (Clean tanpa ikon dekoratif) */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[var(--border-subtle)]">
                     <div>
-                      <h3 className="text-base sm:text-lg font-extrabold text-[var(--text-primary)] flex items-center gap-2">
-                        <UserCheck size={20} className="text-[var(--accent)]" />
-                        Manajemen Akun Staf Perusahaan
+                      <h3 className="text-base sm:text-lg font-extrabold text-[var(--text-primary)]">
+                        Kelola Akun Tim &amp; Staf
                       </h3>
                       <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                        Direktur dan Admin dapat menambahkan staf baru atau membuat link undangan resmi.
+                        Tambahkan akun teknisi atau admin baru, atau bagikan tautan pendaftaran mandiri.
                       </p>
                     </div>
                     <div className="self-start sm:self-center">
                       {isDirector ? (
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 font-bold text-xs">
-                          👑 Otoritas Penuh Direktur
+                        <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 font-bold text-xs">
+                          Akses Penuh Direktur
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 font-bold text-xs">
-                          Mode Admin (Akun Admin Lain Dilindungi)
+                        <span className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] text-[var(--text-secondary)] font-semibold text-xs">
+                          Akses Admin Operasional
                         </span>
                       )}
                     </div>
@@ -2543,16 +2738,17 @@ export const AdminDashboard: React.FC = () => {
 
                   {/* 1. Form Tambah Pengguna Langsung */}
                   <form
+                    data-app-tour="approval-create-form"
                     onSubmit={handleCreateUser}
                     className="clean-card p-5 sm:p-6 bg-[#faf9f7] border border-[#e8e5e0] space-y-4"
                   >
                     <div className="flex items-center justify-between">
                       <div>
-                        <h4 className="font-extrabold text-sm text-[var(--text-primary)] flex items-center gap-2">
-                          <Plus size={16} className="text-[var(--accent)]" /> Tambah Pengguna Langsung
+                        <h4 className="font-extrabold text-sm text-[var(--text-primary)]">
+                          Tambah Akun Staf Baru
                         </h4>
                         <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                          Akun langsung aktif dan dapat langsung digunakan untuk login.
+                          Akun aktif setelah berhasil dibuat.
                         </p>
                       </div>
                     </div>
@@ -2605,15 +2801,13 @@ export const AdminDashboard: React.FC = () => {
                       </div>
 
                       <div className="space-y-1">
-                        <label className="block text-xs font-bold text-[var(--text-secondary)]">Pilih Peran / Role *</label>
+                        <label className="block text-xs font-bold text-[var(--text-secondary)]">Peran *</label>
                         <select
                           value={newUser.role}
                           onChange={e => setNewUser({ ...newUser, role: e.target.value as AdminUser['role'] })}
                           className="w-full px-3.5 py-2.5 min-h-[44px] text-xs sm:text-sm rounded-xl border border-[var(--border)] bg-white text-[var(--text-primary)] font-semibold focus:outline-none focus:border-[var(--accent)]"
                         >
                           <option value="TEKNISI_LAPANGAN">Teknisi Lapangan (PWA Mobile)</option>
-                          <option value="MARKETING">Marketing / Surveyor</option>
-                          <option value="INVENTORY">Inventory / Staf Gudang</option>
                           <option value="ADMIN">Admin Operasional</option>
                         </select>
                       </div>
@@ -2632,15 +2826,14 @@ export const AdminDashboard: React.FC = () => {
                   </form>
 
                   {/* 2. Form Buat Link Undangan */}
-                  <div className="clean-card p-5 sm:p-6 bg-emerald-50/30 border border-emerald-200/80 space-y-3.5">
+                  <div data-app-tour="approval-invite-card" className="clean-card p-5 sm:p-6 bg-[var(--bg-tertiary)]/50 border border-[var(--border-subtle)] space-y-3.5">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div>
-                        <h4 className="font-extrabold text-sm text-emerald-950 flex items-center gap-2">
-                          <CheckCircle2 size={16} className="text-[var(--accent)]" />
-                          Buat Link Undangan Mandiri (Berlaku 7 Hari)
+                        <h4 className="font-extrabold text-sm text-[var(--text-primary)]">
+                          Undangan Pendaftaran (7 Hari)
                         </h4>
-                        <p className="text-xs text-emerald-800 mt-0.5">
-                          Calon staf dapat mengisi data diri dan password secara mandiri melalui tautan ini.
+                        <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                          Calon staf dapat mengisi data diri dan kata sandi secara mandiri melalui tautan ini.
                         </p>
                       </div>
                     </div>
@@ -2652,8 +2845,6 @@ export const AdminDashboard: React.FC = () => {
                         className="px-3.5 py-2 min-h-[44px] text-xs sm:text-sm font-semibold rounded-xl border border-emerald-300 bg-white text-[var(--text-primary)]"
                       >
                         <option value="TEKNISI_LAPANGAN">Undangan: Teknisi Lapangan</option>
-                        <option value="MARKETING">Undangan: Marketing</option>
-                        <option value="INVENTORY">Undangan: Inventory / Gudang</option>
                         <option value="ADMIN">Undangan: Admin Perusahaan</option>
                       </select>
                       <button
@@ -2686,12 +2877,12 @@ export const AdminDashboard: React.FC = () => {
                               navigator.clipboard.writeText(inviteLink.url);
                               setActionBanner({
                                 tone: 'success',
-                                message: 'Link undangan berhasil disalin ke clipboard.',
+                                message: 'Tautan undangan disalin.',
                               });
                             }}
                             className="min-h-[42px] px-4 py-2 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-xs shrink-0"
                           >
-                            <Copy size={13} /> Salin Link
+                            <Copy size={13} /> Salin Tautan
                           </button>
                         </div>
                       </div>
@@ -2699,7 +2890,7 @@ export const AdminDashboard: React.FC = () => {
                   </div>
 
                   {/* 3. Daftar Akun Pengguna Terdaftar */}
-                  <div className="space-y-4 pt-2">
+                  <div data-app-tour="approval-user-list" className="space-y-4 pt-2">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <h4 className="text-sm font-extrabold text-[var(--text-primary)]">
@@ -2820,34 +3011,16 @@ export const AdminDashboard: React.FC = () => {
                                     {u.phone && <span>• WA: {u.phone}</span>}
                                   </div>
 
-                                  {/* Indikator Perangkat, Versi Aplikasi, Geofence, Face ID & Live Tracking (Screenshot 10: Master Anggota) */}
+                                  {/* Indikator Status Perangkat & Pengaturan Lokasi (Tanpa ikon emoji) */}
                                   <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10.5px]">
                                     <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
-                                      📱 Perangkat: {u.is_active ? 'PWA Mobile Aktif (v2.10.1)' : 'Offline'}
+                                      Aplikasi: {u.is_active ? 'Aktif' : 'Nonaktif'}
                                     </span>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setMemberGeofenceMap(prev => ({
-                                          ...prev,
-                                          [u.id]: !(prev[u.id] ?? true),
-                                        }))
-                                      }
-                                      className={`px-2 py-0.5 rounded-md border font-bold cursor-pointer ${
-                                        (memberGeofenceMap[u.id] ?? true)
-                                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                          : 'bg-amber-50 text-amber-700 border-amber-200'
-                                      }`}
-                                      title="Klik untuk mengubah status wajib Geofence pada anggota ini"
-                                    >
-                                      Geofence: {(memberGeofenceMap[u.id] ?? true) ? 'Aktif' : 'Fleksibel'}
-                                    </button>
-                                    <span className="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
-                                      🛰️ Live Tracking: {liveTrackingEnabled ? 'ON' : 'OFF'}
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 font-semibold">
-                                      🔐 Akses Menu: Role {u.role}
-                                    </span>
+                                    {u.role === 'TEKNISI_LAPANGAN' && (
+                                      <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
+                                        Di luar radius: Tinjauan Admin
+                                      </span>
+                                    )}
                                   </div>
 
                                   <div className="text-[11px] text-[var(--text-muted)]">
@@ -2858,19 +3031,56 @@ export const AdminDashboard: React.FC = () => {
                                 {/* Aksi Manajemen Akun */}
                                 <div className="flex items-center gap-2 shrink-0 self-start md:self-center flex-wrap">
                                   {isSelf ? (
-                                    <span className="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-500 font-semibold text-xs border border-slate-200">
-                                      Sesi Aktif
-                                    </span>
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => setShowChangePassword(true)}
+                                        className="min-h-[42px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 text-xs font-bold transition-colors cursor-pointer"
+                                      >
+                                        Ubah Kata Sandi
+                                      </button>
+                                      <span className="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-500 font-semibold text-xs border border-slate-200">
+                                        Sesi Aktif
+                                      </span>
+                                    </>
                                   ) : cannotManage ? (
                                     <div
                                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-xs font-semibold"
-                                      title="Admin tidak memiliki wewenang menonaktifkan akun Admin lainnya. Tindakan ini hanya dapat dilakukan oleh Direktur."
+                                      title="Hanya Direktur yang dapat menonaktifkan akun Admin lain."
                                     >
                                       <Lock size={13} className="text-amber-600" />
                                       <span>Khusus Wewenang Direktur</span>
                                     </div>
                                   ) : (
                                     <>
+                                      <AlertDialog>
+                                        <AlertDialogTrigger asChild>
+                                          <button
+                                            type="button"
+                                            className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-xs font-bold transition-colors cursor-pointer"
+                                          >
+                                            Kirim Tautan Atur Ulang Sandi
+                                          </button>
+                                        </AlertDialogTrigger>
+                                        <AlertDialogContent>
+                                          <AlertDialogHeader>
+                                            <AlertDialogTitle>Reset Kata Sandi {u.name}?</AlertDialogTitle>
+                                            <AlertDialogDescription>
+                                              Tautan pemulihan akan dikirim ke <strong>{u.email}</strong> agar pemilik akun dapat memilih kata sandi baru.
+                                            </AlertDialogDescription>
+                                          </AlertDialogHeader>
+                                          <AlertDialogFooter>
+                                            <AlertDialogCancel className="font-medium">Batalkan</AlertDialogCancel>
+                                            <AlertDialogAction
+                                              onClick={() => void handleResetPasswordToDefault(u)}
+                                              className="bg-emerald-700 hover:bg-emerald-800 text-white font-bold"
+                                            >
+                                              Ya, Kirim Tautan
+                                            </AlertDialogAction>
+                                          </AlertDialogFooter>
+                                        </AlertDialogContent>
+                                      </AlertDialog>
+
                                       {u.is_active ? (
                                         <AlertDialog>
                                           <AlertDialogTrigger asChild>
@@ -2950,12 +3160,18 @@ export const AdminDashboard: React.FC = () => {
                 </div>
               )}
 
-              {activeTab === 'quotation' && <QuotationPage />}
+              {activeTab === 'quotation' && (
+                <div data-app-tour="quotation-workspace">
+                  <QuotationPage />
+                </div>
+              )}
               {(activeTab === 'customers' || activeTab === 'kontrol-rayap') && (
-                <CustomersPage initialSubTab={activeTab === 'kontrol-rayap' ? 'garansi' : 'master'} />
+                <div data-app-tour="customers-workspace">
+                  <CustomersPage initialSubTab={activeTab === 'kontrol-rayap' ? 'garansi' : 'master'} onTaskScheduled={() => void refreshSummaryAndReports()} />
+                </div>
               )}
               {(activeTab === 'order-tracking' || activeTab === 'cashflow' || activeTab === 'performa') && (
-                <div className="space-y-5">
+                <div data-app-tour="order-tracking-workspace" className="space-y-5">
                   <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-card)] p-2 rounded-2xl border border-[var(--border-subtle)]">
                     <button
                       type="button"
@@ -2998,72 +3214,72 @@ export const AdminDashboard: React.FC = () => {
                   {activeTab === 'performa' && <PerformaPage />}
                 </div>
               )}
-              {activeTab === 'inventory' && <InventoryPage />}
-              {activeTab === 'saas-companies' && isMasterSuper && <CompaniesPage />}
+              {activeTab === 'inventory' && (
+                <div data-app-tour="inventory-workspace">
+                  <InventoryPage />
+                </div>
+              )}
+              {activeTab === 'saas-companies' && isMasterSuper && (
+                <div data-app-tour="saas-workspace">
+                  <CompaniesPage />
+                </div>
+              )}
 
-              {(activeTab === 'templates' || activeTab === 'risk-config' || activeTab === 'audit' || (activeTab === 'profile' && isAdmin)) && (
-                <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-card)] p-2 rounded-2xl border border-[var(--border-subtle)] mb-4">
+              {(activeTab === 'templates' || activeTab === 'risk-config' || (activeTab === 'profile' && isAdmin)) && (
+                <div data-app-tour="settings-subtabs" className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-card)] p-1.5 rounded-xl border border-[var(--border-subtle)] mb-4">
                   {isAdmin && (
                     <>
                       <button
                         type="button"
                         onClick={() => setActiveTab('templates')}
-                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                        className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                           activeTab === 'templates'
                             ? 'bg-[var(--accent)] text-white shadow-2xs'
                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]'
                         }`}
                       >
-                        📄 Kop Surat &amp; TTD Direktur
+                        Kop Surat &amp; TTD
                       </button>
                       <button
                         type="button"
                         onClick={() => setActiveTab('risk-config')}
-                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                        className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                           activeTab === 'risk-config'
                             ? 'bg-[var(--accent)] text-white shadow-2xs'
                             : 'text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]'
                         }`}
                       >
-                        ⚖️ Aturan Poin Kehadiran &amp; Retensi Foto
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('audit')}
-                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                          activeTab === 'audit'
-                            ? 'bg-[var(--accent)] text-white shadow-2xs'
-                            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]'
-                        }`}
-                      >
-                        Riwayat Audit Sistem
+                        Aturan Jarak &amp; Foto
                       </button>
                     </>
                   )}
                   <button
                     type="button"
                     onClick={() => setActiveTab('profile')}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                    className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                       activeTab === 'profile'
                         ? 'bg-[var(--accent)] text-white shadow-2xs'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]'
                     }`}
                   >
-                    👤 Profil &amp; Tema Saya
+                    Profil &amp; Tema
                   </button>
                 </div>
               )}
 
-              {activeTab === 'templates' && isAdmin && <TemplateSettingsPanel />}
+              {activeTab === 'templates' && isAdmin && (
+                <div data-app-tour="settings-content">
+                  <TemplateSettingsPanel />
+                </div>
+              )}
 
               {activeTab === 'risk-config' && (
-                <div className="space-y-4">
+                <div data-app-tour="settings-content" className="space-y-4">
                   <RiskConfigPanel
                     config={riskConfig}
                     onSave={handleSaveRiskConfig}
                     onReset={handleResetRiskConfigWithUndo}
                   />
-                  <PhotoRetentionPanel />
                 </div>
               )}
 
@@ -3141,13 +3357,23 @@ export const AdminDashboard: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="pt-4 border-t border-[var(--border-subtle)]">
+                  <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
                     <button
                       type="button"
                       onClick={() => setShowChangePassword(true)}
-                      className="inline-flex items-center gap-2 px-4 py-2 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-bold rounded-lg transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs sm:text-sm font-bold rounded-xl transition-colors cursor-pointer"
                     >
-                      Ubah Kata Sandi
+                      <Lock size={15} aria-hidden="true" />
+                      <span>Ubah Kata Sandi</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={logout}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs sm:text-sm font-bold rounded-xl transition-colors cursor-pointer"
+                    >
+                      <LogOut size={15} aria-hidden="true" />
+                      <span>Keluar Akun (Logout)</span>
                     </button>
                   </div>
                 </div>
@@ -3158,18 +3384,28 @@ export const AdminDashboard: React.FC = () => {
       </div>
 
       {/* Report Detail Modal */}
-      {selectedReportId && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 sm:p-6"
-          onClick={() => setSelectedReportId(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Detail Laporan Pekerjaan"
-        >
-          <div
-            className="relative w-full max-w-3xl clean-card bg-[var(--bg-card)] rounded-2xl shadow-2xl border border-[var(--border-subtle)] flex flex-col max-h-[90vh] sm:max-h-[85vh] overflow-hidden text-[var(--text-primary)]"
-            onClick={e => e.stopPropagation()}
+      <AnimatePresence>
+        {selectedReportId && (
+          <motion.div
+            key="admin-report-detail-modal"
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 sm:p-6"
+            onClick={() => setSelectedReportId(null)}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Detail Laporan Pekerjaan"
           >
+            <motion.div
+              variants={MODAL_PANEL_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="relative w-full max-w-3xl clean-card bg-[var(--bg-card)] rounded-2xl shadow-2xl border border-[var(--border-subtle)] flex flex-col max-h-[90vh] sm:max-h-[85vh] overflow-hidden text-[var(--text-primary)]"
+              onClick={e => e.stopPropagation()}
+            >
             {detailLoading && (
               <div className="p-8 space-y-4" aria-busy="true">
                 <Skeleton className="h-6 w-56" />
@@ -3177,11 +3413,21 @@ export const AdminDashboard: React.FC = () => {
                 <Skeleton className="h-48 w-full rounded-xl" />
               </div>
             )}
+            {!detailLoading && detailError && (
+              <div className="p-6 space-y-4" role="alert">
+                <h2 className="font-bold">Detail laporan gagal dimuat</h2>
+                <p>{detailError}</p>
+                <div className="flex items-center gap-3">
+                  <button type="button" className="px-3 py-2 rounded-lg bg-[var(--accent)] text-white" onClick={() => setSelectedReportId(selectedReportId)}>Coba lagi</button>
+                  <button type="button" className="px-3 py-2 rounded-lg border border-[var(--border-subtle)]" onClick={() => setSelectedReportId(null)}>Tutup</button>
+                </div>
+              </div>
+            )}
             {!detailLoading && selectedReport && (
               <>
                 <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-tertiary)] shrink-0">
                   <div className="flex items-center gap-3 min-w-0">
-                    <RiskBadge level={selectedReport.riskLevel} score={selectedReport.riskScore} size="lg" />
+                    <RiskBadge level={selectedReport.riskLevel} score={selectedReport.riskScore} status={selectedReport.status} size="lg" />
                     <div className="min-w-0">
                       <h2 className="text-base font-bold text-[var(--text-primary)] truncate">
                         {selectedReport.projectName}
@@ -3195,7 +3441,17 @@ export const AdminDashboard: React.FC = () => {
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {selectedReport.photos.some(p => !p.purgedAt && Boolean(p.url)) && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenArchiveForSingleReport(selectedReport)}
+                        title="Unduh foto ZIP tanpa menghapus foto asli"
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/15 transition-colors cursor-pointer"
+                      >
+                        <Download size={14} aria-hidden="true" /> Foto (ZIP)
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleDownloadVisitReport}
@@ -3269,6 +3525,15 @@ export const AdminDashboard: React.FC = () => {
                         {selectedReport.scheduledStartTime} WIB
                       </span>
                     </div>
+                    {isAdmin && activeCompanyId && <AdminTaskAssignment key={`${selectedReport.id}:${selectedReport.updatedAt}`} report={selectedReport} companyId={activeCompanyId}
+                      onSaved={async () => {
+                        const ticket = detailSelection;
+                        if (ticket && isDetailCurrent(ticket, selectedReport.id)) {
+                          const report = await fetchAdminReportDetail(ticket.id);
+                          acceptDetailResult(ticket, report);
+                        }
+                        if (ticket?.scope === dashboardScopeRef.current) await refreshSummaryAndReports();
+                      }} />}
                     {selectedReport.teamMembers && selectedReport.teamMembers.length > 0 && (
                       <div className="col-span-2 sm:col-span-4 pt-2 border-t border-[var(--border-subtle)]">
                         <span className="text-[var(--text-muted)] block text-[11px] mb-1">
@@ -3367,7 +3632,7 @@ export const AdminDashboard: React.FC = () => {
 
                   <div>
                     <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider mb-2.5">
-                      Data Perlakuan (Treatment)
+                      Data Tindakan
                     </h4>
                     {!selectedReport.treatmentRecord ? (
                       <div className="bg-[var(--status-draft-bg)] border border-[var(--status-draft-border)] p-3.5 rounded-xl text-[var(--status-draft-text)] text-xs">
@@ -3510,11 +3775,11 @@ export const AdminDashboard: React.FC = () => {
                           )}
                           <div>
                             <span className="text-[var(--text-muted)] block text-[11px] font-bold">
-                              KRITIK &amp; SARAN
+                              PENILAIAN PELANGGAN
                             </span>
                             <p className="font-medium text-[var(--text-primary)] text-sm mt-0.5 whitespace-pre-wrap clean-card bg-[var(--bg-card)] border border-[var(--border-subtle)] p-2.5 rounded-lg italic">
                               {selectedReport.customerFeedback || (
-                                <span className="text-[var(--text-muted)] not-italic">Tidak ada ulasan.</span>
+                                <span className="text-[var(--text-muted)] not-italic">Belum ada penilaian.</span>
                               )}
                             </p>
                           </div>
@@ -3538,9 +3803,25 @@ export const AdminDashboard: React.FC = () => {
                   )}
 
                   <div>
-                    <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider mb-2.5">
-                      Bukti Foto Pekerjaan ({selectedReport.photos.length})
-                    </h4>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                      <h4 className="text-xs font-bold text-[var(--text-secondary)] uppercase tracking-wider">
+                        Bukti Foto Pekerjaan ({selectedReport.photos.length} foto)
+                      </h4>
+                      {selectedReport.photos.some(p => !p.purgedAt && Boolean(p.url)) ? (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenArchiveForSingleReport(selectedReport)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold transition-colors cursor-pointer"
+                        >
+                          <Download size={12} />
+                          <span>Unduh Foto (ZIP)</span>
+                        </button>
+                      ) : selectedReport.photos.length > 0 ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold">
+                          Foto asli tidak tersedia untuk diunduh
+                        </span>
+                      ) : null}
+                    </div>
                     {selectedReport.photos.length === 0 ? (
                       <p className="text-xs text-[var(--text-muted)]">Belum ada foto dokumentasi.</p>
                     ) : (
@@ -3631,7 +3912,7 @@ export const AdminDashboard: React.FC = () => {
                     </div>
                   )}
 
-                  {selectedReport.status !== 'REVIEWED' && (
+                  {isReviewableStatus(selectedReport.status) && (
                     <div className="pt-4 border-t border-[var(--border-subtle)]">
                       {!isReviewing ? (
                         <button
@@ -3683,23 +3964,34 @@ export const AdminDashboard: React.FC = () => {
                 </div>
               </>
             )}
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Project Detail Modal */}
-      {selectedProject && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 sm:p-6"
-          onClick={() => setSelectedProject(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Detail Proyek"
-        >
-          <div
-            className="relative w-full max-w-3xl clean-card bg-[var(--bg-card)] rounded-2xl shadow-2xl border border-[var(--border-subtle)] flex flex-col max-h-[90vh] sm:max-h-[85vh] overflow-hidden text-[var(--text-primary)]"
-            onClick={e => e.stopPropagation()}
+      <AnimatePresence>
+        {selectedProject && (
+          <motion.div
+            key="admin-project-detail-modal"
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 sm:p-6"
+            onClick={() => setSelectedProject(null)}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Detail Proyek"
           >
+            <motion.div
+              variants={MODAL_PANEL_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="relative w-full max-w-3xl clean-card bg-[var(--bg-card)] rounded-2xl shadow-2xl border border-[var(--border-subtle)] flex flex-col max-h-[90vh] sm:max-h-[85vh] overflow-hidden text-[var(--text-primary)]"
+              onClick={e => e.stopPropagation()}
+            >
             <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-tertiary)] shrink-0">
               <div className="flex items-center gap-3 min-w-0">
                 <span
@@ -3838,16 +4130,19 @@ export const AdminDashboard: React.FC = () => {
                 </div>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       {showMonthlyRecapModal && (
         <MonthlyRecapBuilderModal
+          key={dashboardScope}
+          isCurrent={() => dashboardScope === dashboardScopeRef.current}
           isOpen={showMonthlyRecapModal}
           initialCategoryMode={recapModalMode}
           onClose={() => setShowMonthlyRecapModal(false)}
           userRole={user?.role}
-          companyId={activeCompanyId}
+          companyId={isSuper ? activeCompanyId : user?.companyId}
           defaultCompilerName={user?.name || 'Admin Operasional'}
           availableCustomers={Array.from(
             new Set([
@@ -3855,11 +4150,193 @@ export const AdminDashboard: React.FC = () => {
               ...quotationsList.map(q => q.kepadaNama).filter(Boolean),
             ])
           )}
-          reports={selectedReport ? [selectedReport] : []}
         />
       )}
-      {viewingPhoto && <PhotoViewerModal photo={viewingPhoto} onClose={() => setViewingPhoto(null)} />}
-      {showChangePassword && <ChangePasswordModal onClose={() => setShowChangePassword(false)} />}
+      <AnimatePresence>
+        {viewingPhoto && (
+          <PhotoViewerModal
+            key="admin-photo-viewer"
+            photo={viewingPhoto}
+            onClose={() => setViewingPhoto(null)}
+          />
+        )}
+      </AnimatePresence>
+      <AnimatePresence>
+        {showChangePassword && (
+          <motion.div
+            key="admin-change-password"
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+          >
+            <ChangePasswordModal onClose={() => setShowChangePassword(false)} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {archiveModalOpen && (
+          <motion.div
+            key="admin-archive-modal"
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4"
+            onClick={() => !archiveDownloading && setArchiveModalOpen(false)}
+          >
+            <motion.div
+              variants={MODAL_PANEL_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="w-full max-w-xl rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
+              onClick={e => e.stopPropagation()}
+            >
+            <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-extrabold text-[var(--text-primary)]">
+                  Unduh Arsip Foto (ZIP)
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                  Cakupan: <span className="font-semibold text-[var(--text-primary)]">{archiveScopeTitle}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={archiveDownloading}
+                onClick={() => setArchiveModalOpen(false)}
+                className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto text-xs">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] p-3.5 space-y-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] block">
+                  Format Nama Berkas
+                </span>
+                <code className="block text-xs font-mono font-bold text-[var(--text-primary)] bg-[var(--bg-card)] px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] break-all">
+                  {'{YYYY-MM-DD}_{Nama-Laporan-Pelanggan}_{Nama-Teknisi}_{Tahap-Foto}_{No}.jpg'}
+                </code>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Arsip berformat <strong>.zip</strong>.
+                </p>
+              </div>
+
+              {archivePreparing ? (
+                <div className="py-10 text-center space-y-2">
+                  <Loader2 size={22} className="animate-spin mx-auto text-[var(--accent)]" />
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Memeriksa foto laporan...
+                  </p>
+                </div>
+              ) : archivePreviewEntries.length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] p-6 text-center space-y-1.5">
+                  <p className="text-sm font-bold text-[var(--text-primary)]">
+                    Tidak Ada Foto untuk Diunduh
+                  </p>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Tidak ada foto asli yang tersedia dalam laporan yang dipilih.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="font-bold text-[var(--text-primary)]">
+                        Daftar File Foto Siap Diunduh ({archivePreviewEntries.length} Foto)
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)] font-mono">
+                        Estimasi ukuran: ±{Math.max(40, archivePreviewEntries.length * 50)} KB
+                      </span>
+                    </div>
+                    <div className="max-h-44 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] divide-y divide-[var(--border-subtle)]">
+                      {archivePreviewEntries.map((item, idx) => (
+                        <div key={`${item.photo.id}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-mono text-[11px] font-semibold text-[var(--text-primary)] truncate" title={item.filename}>
+                              {item.filename}
+                            </p>
+                            <p className="text-[10px] text-[var(--text-muted)] truncate">
+                              Laporan: {item.clientName} • Teknisi: {item.executorName} • Tanggal: {item.dateStr}
+                            </p>
+                          </div>
+                          <span className="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                            {item.photo.photoType.replace('_', ' ')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-[var(--text-secondary)]" role="status">Unduhan tidak menghapus foto asli.</p>
+                </>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[var(--border-subtle)] bg-[var(--bg-tertiary)] flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={archiveDownloading}
+                onClick={() => setArchiveModalOpen(false)}
+                className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:bg-[var(--bg-tertiary)] text-xs font-semibold text-[var(--text-secondary)] transition-colors cursor-pointer"
+              >
+                Tutup
+              </button>
+              {archivePreviewEntries.length > 0 && (
+                <button
+                  type="button"
+                  disabled={archiveDownloading || archivePreparing}
+                  onClick={() => void handleExecuteArchiveDownload()}
+                  className="px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-bold shadow-2xs transition-colors disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+                >
+                  {archiveDownloading ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      <span>Membuat arsip ZIP...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download size={14} />
+                      <span>
+                        {`Unduh Arsip (${archivePreviewEntries.length} Foto)`}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Komponen Panduan Aplikasi — Tur Interaktif Lintas Modul */}
+      <AppGuideTour
+        mode={appGuideMode}
+        userRole={user?.role}
+        activeTab={activeTab}
+        availableModuleIds={sidebarItems.map(item => item.id)}
+        onNavigateTab={tabId => {
+          setCameFromDashboard(false);
+          setActiveTab(tabId as Tab);
+        }}
+        onStartTour={() => {
+          setMobileMenuOpen(false);
+          setAppGuideMode('tour');
+        }}
+        onOpenRoleGuidebook={() => setShowRoleGuidebook(true)}
+        onClose={() => setAppGuideMode('idle')}
+        onComplete={() => setAppGuideMode('idle')}
+      />
+
+      <RoleGuidebookModal
+        isOpen={showRoleGuidebook}
+        onClose={() => setShowRoleGuidebook(false)}
+      />
     </AppLayout>
   );
 };
@@ -3950,7 +4427,7 @@ const RiskConfigPanel: React.FC<{
             </AlertDialogTrigger>
             <AlertDialogContent>
               <AlertDialogHeader>
-                <AlertDialogTitle>Kembalikan Konfigurasi Poin ke Nilai Bawaan?</AlertDialogTitle>
+                <AlertDialogTitle>Kembalikan Pengaturan Risiko ke Nilai Bawaan?</AlertDialogTitle>
                 <AlertDialogDescription>
                   Seluruh batas poin kehadiran dan risiko akan dikembalikan ke nilai standar sistem. Anda masih dapat mengurungkan tindakan ini sesaat setelah direset.
                 </AlertDialogDescription>
@@ -3975,142 +4452,6 @@ const RiskConfigPanel: React.FC<{
         >
           {saving && <Loader2 size={16} className="animate-spin" aria-hidden="true" />} Simpan Konfigurasi
         </button>
-      </div>
-    </div>
-  );
-};
-
-const PhotoRetentionPanel: React.FC = () => {
-  const [months, setMonths] = useState(2);
-  const [preview, setPreview] = useState<PhotoPurgePreview | null>(null);
-  const [isLoadingPreview, setIsLoadingPreview] = useState(true);
-  const [isPurging, setIsPurging] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadPreview = useCallback(async (m: number) => {
-    setIsLoadingPreview(true);
-    setError(null);
-    try {
-      const res = await fetchPhotoPurgePreview(m);
-      setPreview(res);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Gagal memuat perkiraan retensi foto.');
-    } finally {
-      setIsLoadingPreview(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadPreview(months);
-  }, [months, loadPreview]);
-
-  const handlePurge = async () => {
-    if (isPurging) return;
-    setIsPurging(true);
-    setError(null);
-    try {
-      const result = await purgeOldPhotos(months);
-      setResultMessage(
-        `${result.purgedCount} foto berhasil dihapus${
-          result.failedCount > 0 ? `, ${result.failedCount} gagal` : ''
-        }. Data laporan lainnya tidak berubah.`
-      );
-      setConfirmOpen(false);
-      await loadPreview(months);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Gagal menghapus foto lama.');
-    } finally {
-      setIsPurging(false);
-    }
-  };
-
-  return (
-    <div className="clean-card bg-[var(--bg-card)] p-5 rounded-xl border border-[var(--border-subtle)]">
-      <h3 className="font-bold text-sm text-[var(--text-primary)] mb-1">
-        Retensi Penyimpanan Foto
-      </h3>
-      <p className="text-xs text-[var(--text-muted)] mb-4">
-        Menghapus <strong>file foto</strong> yang lebih lama dari batas waktu di bawah untuk menghemat penyimpanan. Data laporan, GPS, timestamp, riwayat treatment, dan audit log <strong>tidak ikut terhapus</strong> — hanya gambarnya.
-      </p>
-
-      <div className="flex flex-wrap items-center gap-3 mb-4">
-        <span className="text-xs font-semibold text-[var(--text-secondary)]">Hapus foto lebih lama dari:</span>
-        <div className="flex flex-wrap gap-1.5">
-          {[1, 2, 3, 6, 12].map(m => (
-            <button
-              key={m}
-              type="button"
-              onClick={() => setMonths(m)}
-              className={`text-xs px-2.5 py-1.5 rounded-lg border font-medium transition-all cursor-pointer ${
-                months === m
-                  ? 'bg-rose-600 text-white border-rose-600'
-                  : 'bg-[var(--bg-card)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-tertiary)]'
-              }`}
-            >
-              {m} bulan
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {error && (
-        <p className="text-xs text-[var(--status-flagged-text)] bg-[var(--status-flagged-bg)] border border-[var(--status-flagged-border)] rounded-lg px-3 py-2 mb-3">
-          {error}
-        </p>
-      )}
-      {resultMessage && (
-        <p className="text-xs text-[var(--status-completed-text)] bg-[var(--status-completed-bg)] border border-[var(--status-completed-border)] rounded-lg px-3 py-2 mb-3">
-          {resultMessage}
-        </p>
-      )}
-
-      <div className="bg-[var(--bg-tertiary)] rounded-lg p-3.5 border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        {isLoadingPreview ? (
-          <span className="text-xs text-[var(--text-muted)]">Menghitung foto yang memenuhi syarat...</span>
-        ) : preview ? (
-          <div className="text-xs text-[var(--text-secondary)]">
-            <span className="font-bold text-[var(--text-primary)] text-base font-mono tabular-nums">
-              {preview.eligibleCount}
-            </span>{' '}
-            foto akan dihapus
-            {preview.oldestPhotoDate && (
-              <span> (paling lama: {new Date(preview.oldestPhotoDate).toLocaleDateString('id-ID')})</span>
-            )}
-          </div>
-        ) : null}
-
-        {!confirmOpen ? (
-          <button
-            type="button"
-            onClick={() => setConfirmOpen(true)}
-            disabled={isLoadingPreview || !preview || preview.eligibleCount === 0}
-            className="text-xs font-bold px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
-          >
-            Hapus Sekarang
-          </button>
-        ) : (
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-[var(--status-flagged-text)]">Yakin hapus permanen?</span>
-            <button
-              type="button"
-              onClick={() => setConfirmOpen(false)}
-              disabled={isPurging}
-              className="text-xs px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] cursor-pointer"
-            >
-              Batal
-            </button>
-            <button
-              type="button"
-                              onClick={handlePurge}
-              disabled={isPurging}
-              className="text-xs font-bold px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
-            >
-              {isPurging && <Loader2 size={13} className="animate-spin" aria-hidden="true" />} Ya, Hapus
-            </button>
-          </div>
-        )}
       </div>
     </div>
   );

@@ -1,4 +1,6 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { customerWorkStatus, customerQuotationStatusLabel, parseScheduleCoordinates } from './customerWorkStatus';
+import { parseControlDate, todayInJakarta } from './controlDate';
 import { useDebouncedValue } from '@/shared/hooks/useDebouncedValue';
 import { Pagination } from '@/shared/ui/Pagination';
 import {
@@ -15,24 +17,30 @@ import { supabase } from '@/shared/lib/supabase';
 import { useAuthStore } from '@/app/store/authStore';
 import { getQuotations, updateCustomerProfileQuotations } from '@/shared/api/quotationService';
 import * as XLSX from "xlsx";
-import { UploadCloud, Download, Plus } from "lucide-react";
+import { UploadCloud, Download, Plus, Send } from "lucide-react";
 import { getCustomerRecapPermission, setCustomerRecapPermission } from '@/shared/lib/permenkesRecapEngine';
 import { formatDate } from '@/shared/lib/utils';
+import { addCalendarMonths, readControlHistory } from "./monitoringData";
+import { warrantyToTotalMonths } from '@/shared/lib/warrantyPricingEngine';
 import { LAYANAN_CONFIG } from '@/shared/lib/quotationConfig';
-import type { Quotation } from '@/entities/types';
+import type { Quotation, ServiceType } from '@/entities/types';
 import { MapPicker } from '@/widgets/common/MapPicker';
 import { KontrolRayapPage } from './KontrolRayapPage';
 import { searchAddressSuggestions, type AddressSuggestion } from '@/shared/utils/geocoding';
+import { fetchMyProjects, createProject, PartialProjectCreationError } from '@/shared/api/projects';
+import { resolveProjectCompanyId, resolveScheduledExecutor, UNASSIGNED_TASK_OPTION } from '@/shared/utils/reportAssignment';
 
 interface ControlChecklist {
     id: string; tanggal: Date; teknisi: string; catatan: string;
     hasilKontrol: "baik" | "perlu_tindak_lanjut" | "darurat";
+    actionOnly?: boolean;
 }
 interface WarrantyInfo {
-    quotationId: string; noSurat: string; garansiTahun: number; jenisGaransi?: string;
+    quotationId: string; noSurat: string; garansiTahun: number; garansiBulan: number; jenisGaransi?: string;
     dealAt: Date; expiredAt: Date; isActive: boolean; daysRemaining: number;
 }
 interface ServiceRecord {
+    source: "quotation" | "project";
     noSurat: string; kategori: "AR" | "PCO"; jenisLayanan: string;
     tanggal: Date; status: string; marketingNama: string;
     garansiTahun?: number; jenisGaransi?: string;
@@ -73,36 +81,57 @@ interface DerivedCustomer {
     services: ServiceRecord[]; totalQuotations: number; totalDeal: number;
     lastServiceDate: Date | null; jasaDigunakan: string[];
     warranties: WarrantyInfo[]; activeWarranty: WarrantyInfo | null;
+    needsAdminDetails?: boolean;
     checklists: ControlChecklist[];
 }
 
 const STATUS_COLOR: Record<string, string> = {
-    draft: "bg-slate-100 text-slate-500", pending: "bg-amber-100 text-amber-700",
+    draft: "bg-slate-100 text-slate-600", pending: "bg-amber-100 text-amber-700",
     approved: "bg-blue-100 text-blue-700", rejected: "bg-red-100 text-red-600",
-    sent_to_client: "bg-yellow-100 text-yellow-700", deal: "bg-emerald-100 text-emerald-700",
-    cancelled: "bg-slate-100 text-slate-400",
+    sent_to_client: "bg-cyan-100 text-cyan-700", deal: "bg-emerald-100 text-emerald-700",
+    cancelled: "bg-slate-100 text-slate-400", working: "bg-blue-100 text-blue-700", flagged: "bg-red-100 text-red-700", unknown: "bg-slate-100 text-slate-600",
 };
 const STATUS_LABEL: Record<string, string> = {
-    draft: "Draft", pending: "Menunggu", approved: "Disetujui",
-    rejected: "Ditolak", sent_to_client: "Dikirim", deal: "Deal", cancelled: "Batal",
+    draft: "Terdaftar", pending: "Terjadwal", approved: "Terverifikasi",
+    rejected: "Dibatalkan", sent_to_client: "Dilaporkan", deal: "Selesai Dilaporkan", cancelled: "Batal", working: "Sedang Dikerjakan", flagged: "Perlu Ditinjau", unknown: "Status Belum Diketahui",
 };
+
+function getSmartCustomerInitials(rawName: string): string {
+    const cleaned = rawName
+        .replace(/\([^)]*\)/g, " ")
+        .replace(/\b(PT\.?|CV\.?|UD\.?|RS\.?|RSUD|Bpk\.?|Bapak|Ibu|Dr\.?|Prof\.?|Persero|Tbk\.?|KC|UP3)\b/gi, " ")
+        .trim();
+    const parts = cleaned.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+        return (parts[0][0] + parts[1][0]).toUpperCase();
+    }
+    if (parts.length === 1 && parts[0].length >= 2) {
+        return parts[0].slice(0, 2).toUpperCase();
+    }
+    return rawName.trim().slice(0, 2).toUpperCase() || "PL";
+}
 
 function WarrantyBadge({ w }: { w: WarrantyInfo | null }) {
     if (!w) return null;
     const expiring = w.isActive && w.daysRemaining <= 60;
     const cls = !w.isActive
-        ? "bg-red-600 border-red-700 text-white shadow-2xs"
+        ? "bg-red-50 border-red-200 text-red-700"
         : expiring
-        ? "bg-amber-500 border-amber-600 text-white shadow-2xs"
-        : "bg-emerald-100 border-emerald-300 text-emerald-800";
+        ? "bg-amber-50 border-amber-200 text-amber-700"
+        : "bg-emerald-50 border-emerald-200 text-emerald-700";
+    const dotCls = !w.isActive
+        ? "bg-red-500"
+        : expiring
+        ? "bg-amber-500"
+        : "bg-emerald-500";
     return (
-        <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${cls}`}>
-            {!w.isActive ? <AlertTriangle size={10} /> : expiring ? <Clock size={10} /> : <Shield size={10} />}
+        <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[10.5px] font-semibold border ${cls}`}>
+            <span className={`w-1.5 h-1.5 rounded-full ${dotCls}`} />
             {!w.isActive
-                ? "MERAH: Garansi Terlewat / Habis"
+                ? "Garansi Habis"
                 : expiring
-                ? `KUNING: Segera Habis (${w.daysRemaining} hari lagi)`
-                : `HIJAU: Garansi Aktif (${w.daysRemaining} hari lagi)`}
+                ? `Segera Kontrol (${w.daysRemaining} hr)`
+                : `Garansi Aktif (${w.daysRemaining} hr)`}
         </span>
     );
 }
@@ -111,44 +140,69 @@ function ChecklistModal({ customer, onClose, onSaved }: {
     customer: DerivedCustomer; onClose: () => void; onSaved: (c: ControlChecklist) => void;
 }) {
     const { user } = useAuthStore();
-    const [tanggal, setTanggal] = useState(new Date().toISOString().slice(0, 10));
+    const [tanggal, setTanggal] = useState(() => todayInJakarta());
     const [catatan, setCatatan] = useState("");
     const [hasil, setHasil] = useState<ControlChecklist["hasilKontrol"]>("baik");
     const [saving, setSaving] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const savingRef = useRef(false);
+    const operationId = useRef<string | null>(null);
+    const operationCreatedAt = useRef<Date | null>(null);
+    const dateInput = useRef<HTMLInputElement>(null);
     const opts = [
         { val: "baik" as const, label: "Baik", cls: "bg-emerald-50 border-emerald-300 text-emerald-700" },
         { val: "perlu_tindak_lanjut" as const, label: "Perlu Tindak Lanjut", cls: "bg-amber-50 border-amber-300 text-amber-700" },
         { val: "darurat" as const, label: "Darurat", cls: "bg-red-50 border-red-300 text-red-700" },
     ];
     const handleSave = async () => {
-        if (!user) return;
+        if (savingRef.current) return;
+        const controlDate = parseControlDate(tanggal);
+        if (!controlDate) {
+            setError('Pilih tanggal kontrol yang valid.');
+            dateInput.current?.focus();
+            return;
+        }
+        if (!user?.companyId) {
+            setError('Sesi atau perusahaan tidak tersedia. Masuk kembali lalu coba lagi.');
+            return;
+        }
+        // Preserve the same key on retry, including when the first response was lost.
+        operationId.current ??= `${customer.id}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
+        operationCreatedAt.current ??= new Date();
+        const id = operationId.current;
+        const entry: ControlChecklist = { id, tanggal: controlDate, teknisi: user.name, catatan, hasilKontrol: hasil };
+        savingRef.current = true;
         setSaving(true);
+        setError(null);
         try {
-            const id = `${customer.id}_${Date.now()}`;
-            const entry: ControlChecklist = { id, tanggal: new Date(tanggal), teknisi: user.name, catatan, hasilKontrol: hasil };
             await setDoc(doc(db, "customerChecklists", id), {
                 customerId: customer.id, customerName: customer.name, companyId: user.companyId,
                 tanggal: Timestamp.fromDate(entry.tanggal), teknisi: entry.teknisi,
                 catatan: entry.catatan, hasilKontrol: entry.hasilKontrol,
-                createdAt: Timestamp.fromDate(new Date()),
+                createdAt: Timestamp.fromDate(operationCreatedAt.current),
             });
             onSaved(entry); onClose();
-        } finally { setSaving(false); }
+        } catch {
+            setError('Kontrol belum dapat dipastikan tersimpan. Periksa koneksi lalu coba lagi.');
+        } finally {
+            savingRef.current = false;
+            setSaving(false);
+        }
     };
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={onClose} />
+            <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => { if (!saving) onClose(); }} />
             <div className="relative bg-white rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-4">
                 <div className="flex items-center gap-2">
                     <ClipboardCheck size={18} className="text-blue-600" />
                     <h3 className="font-bold text-slate-900">Tambah Kontrol Berkala</h3>
-                    <button onClick={onClose} className="ml-auto text-slate-400 hover:text-slate-600"><X size={16} /></button>
+                    <button onClick={onClose} disabled={saving} aria-label="Tutup" className="ml-auto text-slate-400 hover:text-slate-600 disabled:opacity-50"><X size={16} /></button>
                 </div>
                 <p className="text-xs text-slate-500">Pelanggan: <strong>{customer.name}</strong></p>
                 <div className="space-y-3">
                     <div>
-                        <label className="block text-xs font-bold text-slate-500 mb-1">Tanggal Kontrol</label>
-                        <input type="date" value={tanggal} onChange={e => setTanggal(e.target.value)}
+                        <label htmlFor="control-date" className="block text-xs font-bold text-slate-500 mb-1">Tanggal Kontrol</label>
+                        <input id="control-date" ref={dateInput} type="date" required value={tanggal} aria-invalid={error && !parseControlDate(tanggal) ? true : undefined} aria-describedby={error ? 'control-error' : undefined} onChange={e => { setTanggal(e.target.value); setError(null); }}
                             className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-300" />
                     </div>
                     <div>
@@ -169,8 +223,9 @@ function ChecklistModal({ customer, onClose, onSaved }: {
                             className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-300 resize-none" />
                     </div>
                 </div>
+                {error && <p id="control-error" role="alert" className="text-xs text-red-700">{error}</p>}
                 <div className="flex gap-2">
-                    <button onClick={onClose} className="flex-1 py-2.5 text-sm rounded-xl bg-slate-100 text-slate-600 font-medium hover:bg-slate-200">Batal</button>
+                    <button onClick={onClose} disabled={saving} className="flex-1 py-2.5 text-sm rounded-xl bg-slate-100 text-slate-600 font-medium hover:bg-slate-200 disabled:opacity-50">Batal</button>
                     <button onClick={handleSave} disabled={saving}
                         className="flex-1 py-2.5 text-sm rounded-xl bg-blue-600 text-white font-semibold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-2">
                         {saving ? <Loader2 size={14} className="animate-spin" /> : <CalendarCheck size={14} />} Simpan
@@ -310,7 +365,7 @@ function EditCustomerProfileModal({
                             <MapPin size={18} className="text-blue-600" /> Edit Profil &amp; Titik Lokasi Klien
                         </h3>
                         <p className="text-xs text-slate-500 mt-0.5">
-                            Perbarui kontak, alamat, serta koordinat peta untuk penugasan dan presisi geofencing teknisi
+                            Perbarui kontak, alamat, dan koordinat lokasi pekerjaan.
                         </p>
                     </div>
                     <button onClick={onClose} className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 transition-colors">
@@ -414,7 +469,7 @@ function EditCustomerProfileModal({
                                         onFocus={() => {
                                             if (suggestions.length > 0) setShowSuggestions(true);
                                         }}
-                                        placeholder="Cari gedung / tempat (ala Google Maps)..."
+                                        placeholder="Cari gedung atau lokasi..."
                                         className="w-full pl-9 pr-8 py-2 text-xs border border-blue-200 rounded-xl bg-blue-50/30 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-300"
                                     />
                                     {isSearching && (
@@ -555,99 +610,203 @@ function EditCustomerProfileModal({
     );
 }
 
-function CustomerCard({ customer, expanded, onToggle, onAddChecklist, onEditProfile }: {
-    customer: DerivedCustomer; expanded: boolean; onToggle: () => void; onAddChecklist: () => void; onEditProfile: () => void;
+function CustomerCard({ customer, indexNumber, expanded, onToggle, onAddChecklist, onEditProfile, onScheduleTechnician }: {
+    customer: DerivedCustomer; indexNumber: number; expanded: boolean; onToggle: () => void; onAddChecklist: () => void; onEditProfile: () => void; onScheduleTechnician: () => void;
 }) {
     const lastCl = [...customer.checklists].sort((a, b) => b.tanggal.getTime() - a.tanggal.getTime())[0];
     const latestW = customer.activeWarranty ?? customer.warranties[0] ?? null;
     const isOverdue = (latestW && !latestW.isActive) || lastCl?.hasilKontrol === "darurat";
     const isExpiring = (latestW && latestW.isActive && latestW.daysRemaining <= 60) || lastCl?.hasilKontrol === "perlu_tindak_lanjut";
-    const borderColorCls = isOverdue
-        ? "border-l-4 border-l-red-600 border-red-200 bg-red-50/20"
+    const initials = getSmartCustomerInitials(customer.name);
+
+    const hasTermite = customer.jasaDigunakan.some(j => j.toLowerCase().includes("rayap")) || customer.services.some(s => s.kategori === "AR");
+    const hasPest = customer.jasaDigunakan.some(j => j.toLowerCase().includes("pest") || j.toLowerCase().includes("hama")) || customer.services.some(s => s.kategori === "PCO");
+
+    const avatarToneCls = hasTermite
+        ? "bg-amber-50/90 border-amber-200/80 text-amber-800"
+        : "bg-sky-50/90 border-sky-200/80 text-sky-800";
+
+    const cardBorderCls = isOverdue
+        ? "border-red-200/90 bg-white hover:border-red-300"
         : isExpiring
-        ? "border-l-4 border-l-amber-500 border-amber-200 bg-amber-50/20"
-        : latestW?.isActive
-        ? "border-l-4 border-l-emerald-500 border-slate-200 bg-white"
-        : "border-slate-200 bg-white";
+        ? "border-amber-200/90 bg-white hover:border-amber-300"
+        : "border-slate-200/85 bg-white hover:border-slate-300";
+
+    const warrantyStatusDot = !latestW
+        ? "bg-slate-400"
+        : !latestW.isActive
+        ? "bg-red-500"
+        : latestW.daysRemaining <= 60
+        ? "bg-amber-500"
+        : "bg-emerald-500";
+
+    const warrantyHeadline = !latestW
+        ? "Standar"
+        : !latestW.isActive
+        ? "Garansi Habis"
+        : latestW.daysRemaining <= 60
+        ? "Segera Kontrol"
+        : "Garansi Aktif";
+
+    const warrantySubtext = !latestW
+        ? "Kunjungan reguler"
+        : !latestW.isActive
+        ? "Perlu jadwal ulang"
+        : latestW.daysRemaining >= 365
+        ? `Sisa ~${(latestW.daysRemaining / 365).toFixed(1)} tahun (${latestW.daysRemaining} hr)`
+        : `Sisa ${latestW.daysRemaining} hari lagi`;
+
     return (
-        <div className={`border rounded-2xl overflow-hidden shadow-sm ${borderColorCls}`}>
-            <button onClick={onToggle} className="w-full px-5 py-4 flex items-start gap-4 text-left hover:bg-slate-50 transition-colors">
-                <div className="w-10 h-10 rounded-xl bg-blue-100 flex items-center justify-center text-blue-700 font-bold text-sm shrink-0">
-                    {customer.name.charAt(0).toUpperCase()}
-                </div>
-                <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap mb-0.5">
-                        <p className="text-sm font-bold text-slate-900">{customer.name}</p>
-                        <WarrantyBadge w={customer.activeWarranty ?? customer.warranties[0] ?? null} />
+        <div className={`border rounded-2xl overflow-hidden transition-all duration-150 shadow-2xs ${cardBorderCls}`}>
+            <div
+                onClick={onToggle}
+                role="button"
+                tabIndex={0}
+                onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onToggle(); } }}
+                className="w-full p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-left hover:bg-slate-50/70 transition-colors cursor-pointer"
+            >
+                {/* ZONA 1: Identitas & Alamat Pelanggan */}
+                <div className="flex items-start gap-3.5 min-w-0 lg:w-[40%] xl:w-[42%]">
+                    <div className={`w-11 h-11 rounded-xl border flex flex-col items-center justify-center shrink-0 ${avatarToneCls}`}>
+                        <span className="text-xs font-extrabold tracking-tight leading-none">
+                            {initials}
+                        </span>
+                        <span className="text-[9px] font-mono opacity-75 mt-0.5 leading-none">
+                            No. {indexNumber}
+                        </span>
                     </div>
-                    {customer.address && (
-                        <p className="text-xs text-slate-400 truncate flex items-center gap-1 mb-0.5">
-                            <MapPin size={10} className="shrink-0" /> {customer.address}
+
+                    <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                            <p className="text-sm font-bold text-slate-900 leading-snug truncate">
+                                {customer.name}
+                            </p>
                             {customer.wilayah && customer.wilayah !== "Tidak Diketahui" && (
-                                <span className="ml-1 text-[10px] font-semibold bg-blue-50 text-blue-600 px-1.5 py-0.5 rounded-full shrink-0">
+                                <span className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold bg-slate-100 text-slate-600 border border-slate-200/80 shrink-0">
                                     {customer.wilayah}
                                 </span>
                             )}
+                        </div>
+
+                        <p className="text-xs text-slate-500 line-clamp-1">
+                            {customer.address || "Alamat lokasi belum dilengkapi"}
                         </p>
-                    )}
-                    {customer.wa && (
-                        <a href={`https://wa.me/${customer.wa.replace(/^0/, "62").replace(/\D/g, "")}`}
-                            target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()}
-                            className="inline-flex items-center gap-1 text-[10px] text-green-600 hover:text-green-700 font-medium mb-1">
-                            <MessageCircle size={10} /> {customer.wa}
-                        </a>
-                    )}
-                    <div className="flex items-center gap-1.5 flex-wrap mt-1">
-                        {customer.jasaDigunakan.map(j => (
-                            <span key={j} className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">{j}</span>
-                        ))}
-                        {customer.totalDeal > 0 && (
-                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 flex items-center gap-0.5">
-                                <CheckCircle2 size={9} /> {customer.totalDeal}x deal
-                            </span>
-                        )}
-                        {customer.latitude && customer.longitude ? (
-                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1" title={`GPS: ${customer.latitude.toFixed(6)}, ${customer.longitude.toFixed(6)}`}>
-                                <MapPin size={9} /> GPS Terdata
-                            </span>
-                        ) : (
-                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200 flex items-center gap-1" title="Titik GPS belum diatur">
-                                <MapPin size={9} className="opacity-50" /> Belum Ada Pin
-                            </span>
-                        )}
-                        {lastCl && (
-                            <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full flex items-center gap-0.5
-                                ${lastCl.hasilKontrol === "baik" ? "bg-emerald-100 text-emerald-700"
-                                : lastCl.hasilKontrol === "darurat" ? "bg-red-100 text-red-700"
-                                : "bg-amber-100 text-amber-700"}`}>
-                                <ClipboardCheck size={9} /> Kontrol {formatDate(lastCl.tanggal)}
-                            </span>
-                        )}
+
+                        <div className="flex items-center gap-3 flex-wrap pt-0.5">
+                            {customer.wa ? (
+                                <a
+                                    href={`https://wa.me/${customer.wa.replace(/^0/, "62").replace(/\D/g, "")}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={e => e.stopPropagation()}
+                                    className="text-[11px] font-mono font-semibold text-emerald-700 hover:underline"
+                                >
+                                    WA: {customer.wa}
+                                </a>
+                            ) : (
+                                <span className="text-[11px] text-slate-400">
+                                    Kontak belum diisi
+                                </span>
+                            )}
+                            {customer.up && (
+                                <span className="text-[11px] text-slate-500">
+                                    · PIC: {customer.up}
+                                </span>
+                            )}
+                        </div>
                     </div>
                 </div>
-                <div className="shrink-0 flex items-center gap-2 mt-1">
+
+                {/* ZONA 2: Ringkasan Operasional & Pelaporan (3 Kolom Rapi dengan Tone Lembut) */}
+                <div className="grid grid-cols-3 gap-2 sm:gap-3 lg:flex-1 bg-slate-50/90 border border-slate-200/75 rounded-xl px-3.5 py-2.5">
+                    {/* Kolom Layanan & Kunjungan */}
+                    <div className="min-w-0">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            Layanan
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1 mt-1">
+                            {hasTermite && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-bold bg-amber-50 text-amber-800 border border-amber-200/80">
+                                    Anti Rayap
+                                </span>
+                            )}
+                            {(hasPest || !hasTermite) && (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-bold bg-sky-50 text-sky-800 border border-sky-200/80">
+                                    Pest Control
+                                </span>
+                            )}
+                        </div>
+                        <p className="text-[11px] font-mono font-semibold text-slate-600 mt-1">
+                            {customer.totalDeal}x laporan selesai
+                        </p>
+                    </div>
+
+                    {/* Kolom Status Pin Peta GPS */}
+                    <div className="min-w-0 border-l border-slate-200/80 pl-2.5 sm:pl-3">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            Titik Lokasi
+                        </span>
+                        <div className="flex items-center gap-1.5 mt-1">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${customer.latitude && customer.longitude ? "bg-emerald-500" : "bg-amber-500"}`} />
+                            <p className="text-xs font-bold text-slate-800 truncate">
+                                {customer.latitude && customer.longitude ? "Pin GPS Aktif" : "Belum Ada Pin"}
+                            </p>
+                        </div>
+                        <p className="text-[10.5px] font-mono text-slate-500 truncate mt-0.5">
+                            {customer.latitude && customer.longitude
+                                ? `${customer.latitude.toFixed(4)}, ${customer.longitude.toFixed(4)}`
+                                : "Perlu ditandai"}
+                        </p>
+                    </div>
+
+                    {/* Kolom Status Garansi & Kontrol */}
+                    <div className="min-w-0 border-l border-slate-200/80 pl-2.5 sm:pl-3">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            Masa Garansi
+                        </span>
+                        <div className="flex items-center gap-1.5 mt-1">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${warrantyStatusDot}`} />
+                            <p className="text-xs font-bold text-slate-800 truncate">
+                                {warrantyHeadline}
+                            </p>
+                        </div>
+                        <p className="text-[10.5px] text-slate-500 truncate mt-0.5">
+                            {lastCl ? `Kontrol: ${formatDate(lastCl.tanggal)}` : warrantySubtext}
+                        </p>
+                    </div>
+                </div>
+
+                {/* ZONA 3: Tombol Aksi Cepat */}
+                <div className="shrink-0 flex items-center justify-end gap-2 pt-1 lg:pt-0 border-t lg:border-t-0 border-slate-200/60">
                     <button
                         type="button"
                         onClick={e => { e.stopPropagation(); onEditProfile(); }}
-                        className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                        title="Edit profil pelanggan & titik koordinat GPS"
+                        className="h-8 px-3 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 text-xs font-semibold cursor-pointer transition-colors"
+                        title="Ubah profil dan lokasi pelanggan"
                     >
-                        <Edit3 size={11} /> Edit Profil &amp; Peta
+                        Atur Lokasi
                     </button>
-                    <span
-                        role="button"
-                        tabIndex={0}
-                        onClick={e => { e.stopPropagation(); onAddChecklist(); }}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
-                        title="Catat / Handle Jadwal Kontrol Pelanggan"
+                    <button
+                        type="button"
+                        onClick={e => { e.stopPropagation(); onScheduleTechnician(); }}
+                        className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer transition-colors shadow-2xs inline-flex items-center gap-1"
+                        title="Jadwalkan kunjungan teknisi"
                     >
-                        <ClipboardCheck size={11} /> Handle Kontrol
-                    </span>
-                    <span className="text-slate-400">
-                        {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                        <Send size={12} /> Jadwalkan
+                    </button>
+                    <button
+                        type="button"
+                        onClick={e => { e.stopPropagation(); onAddChecklist(); }}
+                        className="h-8 px-3 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
+                        title="Catat tindak lanjut kontrol"
+                    >
+                        Catat Kontrol
+                    </button>
+                    <span className="w-8 h-8 rounded-lg border border-slate-200 bg-white flex items-center justify-center text-slate-500">
+                        {expanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                     </span>
                 </div>
-            </button>
+            </div>
 
             {expanded && (
                 <div className="border-t border-slate-100">
@@ -754,7 +913,7 @@ function CustomerCard({ customer, expanded, onToggle, onAddChecklist, onEditProf
                                                 ? <span className="font-bold text-emerald-600">{w.daysRemaining} hari lagi</span>
                                                 : <span className="text-slate-400">Kadaluarsa</span>}
                                         </div>
-                                        <p className="text-slate-600">{w.jenisGaransi ?? "Anti Rayap"} · {w.garansiTahun} tahun</p>
+                                        <p className="text-slate-600">{w.jenisGaransi ?? "Garansi Layanan"} · {w.garansiBulan % 12 === 0 ? `${w.garansiBulan / 12} tahun` : `${w.garansiBulan} bulan`}</p>
                                         <p className="text-slate-400 mt-0.5">{formatDate(w.dealAt)} — {formatDate(w.expiredAt)}</p>
                                     </div>
                                 ))}
@@ -792,6 +951,7 @@ function CustomerCard({ customer, expanded, onToggle, onAddChecklist, onEditProf
                                                 <span className="font-semibold text-slate-700">{formatDate(c.tanggal)}</span>
                                                 <span className="text-slate-400 text-[10px] shrink-0">{c.teknisi}</span>
                                             </div>
+                                            {c.actionOnly && <p className="text-amber-700 mt-0.5">Tindak lanjut tercatat. Hasil kontrol belum ditetapkan.</p>}
                                             {c.catatan && <p className="text-slate-500 mt-0.5">{c.catatan}</p>}
                                         </div>
                                     </div>
@@ -800,10 +960,10 @@ function CustomerCard({ customer, expanded, onToggle, onAddChecklist, onEditProf
                         )}
                     </div>
 
-                    {/* Riwayat Pekerjaan */}
+                    {/* Riwayat Kunjungan & Pelaporan Kerja */}
                     <div className="px-5 py-4">
                         <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-3 flex items-center gap-1">
-                            <FileText size={10} /> Riwayat Pekerjaan
+                            <FileText size={10} /> Riwayat Penawaran &amp; Pekerjaan
                         </p>
                         <div className="space-y-2">
                             {customer.services.sort((a, b) => b.tanggal.getTime() - a.tanggal.getTime()).map(s => (
@@ -813,13 +973,13 @@ function CustomerCard({ customer, expanded, onToggle, onAddChecklist, onEditProf
                                             {s.noSurat}
                                         </code>
                                         <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${STATUS_COLOR[s.status] ?? "bg-slate-100 text-slate-500"}`}>
-                                            {STATUS_LABEL[s.status] ?? s.status}
+                                            {s.source === "quotation" ? customerQuotationStatusLabel(s.status) : (STATUS_LABEL[s.status] ?? "Terdata")}
                                         </span>
                                     </div>
                                     <p className="text-xs text-slate-700 font-medium">{s.jenisLayanan}</p>
                                     <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                                         <span className="text-[10px] text-slate-400">{formatDate(s.tanggal)}</span>
-                                        <span className="text-[10px] text-slate-400">· by {s.marketingNama}</span>
+                                        <span className="text-[10px] text-slate-400">· {s.source === "quotation" ? "Marketing" : "Pelaksana"}: {s.marketingNama}</span>
                                         {s.garansiTahun && s.garansiTahun > 0 && (
                                             <span className="text-[10px] text-purple-600 font-semibold">
                                                 · Garansi {s.garansiTahun}thn ({s.jenisGaransi ?? "Anti Rayap"})
@@ -836,16 +996,357 @@ function CustomerCard({ customer, expanded, onToggle, onAddChecklist, onEditProf
     );
 }
 
+// ─── SCHEDULE TO TECHNICIAN MODAL ────────────────────────────────────────────
+
+function ScheduleToTechnicianModal({
+    customer,
+    customerCompanyId,
+    customerActorId,
+    onClose,
+    onScheduled,
+}: {
+    customer: DerivedCustomer;
+    customerCompanyId: string;
+    customerActorId: string;
+    onClose: () => void;
+    onScheduled: () => void;
+}) {
+    const hasTermite = customer.jasaDigunakan.some(j => j.toLowerCase().includes("rayap")) ||
+        customer.services.some(s => s.kategori === "AR");
+    const todayStr = todayInJakarta();
+    const defaultWarrantyMonths = customer.activeWarranty?.garansiBulan ?? customer.warranties[0]?.garansiBulan ?? 0;
+    const fullAddr = customer.addressFull.filter(Boolean).join(", ") || customer.address || "";
+    const latestCl = [...customer.checklists].sort((a, b) => b.tanggal.getTime() - a.tanggal.getTime())[0];
+
+    const [projectName, setProjectName] = useState(
+        `${hasTermite ? "Kontrol / Treatment Rayap" : "Layanan Pest Control"} — ${customer.name}`
+    );
+    const [serviceType, setServiceType] = useState<ServiceType>(
+        hasTermite ? "TERMITE_CONTROL" : "GENERAL_PEST_CONTROL"
+    );
+    const [workDate, setWorkDate] = useState(todayStr);
+    const [startTime, setStartTime] = useState("09:00");
+    const [radius, setRadius] = useState(100);
+    const [address, setAddress] = useState(fullAddr);
+    const [latitude, setLatitude] = useState(customer.latitude != null ? String(customer.latitude) : "");
+    const [longitude, setLongitude] = useState(customer.longitude != null ? String(customer.longitude) : "");
+    const [notes, setNotes] = useState(
+        [
+            customer.wa ? `Kontak PIC/WA: ${customer.wa}` : "",
+            latestCl?.catatan ? `Riwayat terakhir: ${latestCl.catatan.slice(0, 200)}` : "",
+        ].filter(Boolean).join(" | ")
+    );
+    const [saving, setSaving] = useState(false);
+    const submitInFlight = useRef(false);
+    const [err, setErr] = useState("");
+    const [partialFailure, setPartialFailure] = useState(false);
+    const [technicians, setTechnicians] = useState<Array<{ id: string; name: string }>>([]);
+    const [techniciansLoading, setTechniciansLoading] = useState(true);
+    const [techniciansError, setTechniciansError] = useState("");
+    const [loadedScope, setLoadedScope] = useState<string | null>(null);
+    const [executorId, setExecutorId] = useState("");
+    const currentUser = useAuthStore(st => st.user);
+    const activeCompanyId = useAuthStore(st => st.activeCompanyId);
+    const companyId = resolveProjectCompanyId(currentUser, activeCompanyId);
+    const canSchedule = !!currentUser?.isActive && ['ADMIN', 'SUPERADMIN', 'MASTER_SUPER_ADMIN'].includes(currentUser.role);
+    const currentScope = canSchedule && companyId && companyId === customerCompanyId && currentUser.uid === customerActorId
+        ? `${currentUser.uid}:${companyId}` : null;
+
+    useEffect(() => {
+        let active = true;
+        setTechnicians([]);
+        setLoadedScope(null);
+        setExecutorId("");
+        setTechniciansError("");
+        setTechniciansLoading(true);
+        if (!companyId || !currentScope) {
+            setTechniciansLoading(false);
+            setTechniciansError("Sesi atau perusahaan berubah. Buka ulang daftar pelanggan untuk menjadwalkan tugas.");
+            return () => { active = false; };
+        }
+        void (async () => {
+            const { data, error } = await supabase.from("users").select("id, name")
+                .eq("company_id", companyId).eq("role", "TEKNISI_LAPANGAN").eq("is_active", true).order("name");
+            if (!active) return;
+            if (error) setTechniciansError("Daftar teknisi tidak dapat dimuat. Periksa koneksi atau akses pengguna.");
+            else {
+                setTechnicians((data || []).map(user => ({ id: String(user.id), name: String(user.name || "Teknisi") })));
+                setLoadedScope(currentScope);
+            }
+            setTechniciansLoading(false);
+        })().catch(() => {
+            if (active) {
+                setTechniciansLoading(false);
+                setTechniciansError("Daftar teknisi tidak dapat dimuat. Periksa koneksi atau akses pengguna.");
+            }
+        });
+        return () => { active = false; };
+    }, [companyId, currentScope]);
+
+    const handleSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (partialFailure || submitInFlight.current) return;
+        const current = useAuthStore.getState();
+        if (!currentScope || !companyId || current.user?.uid !== customerActorId || current.user?.isActive !== true
+            || current.user?.role !== currentUser?.role || resolveProjectCompanyId(current.user, current.activeCompanyId) !== customerCompanyId
+            || techniciansLoading || techniciansError) {
+            setErr("Penjadwalan belum tersedia. Periksa sesi perusahaan dan daftar teknisi.");
+            return;
+        }
+        let assignedExecutor: string | null;
+        try {
+            assignedExecutor = resolveScheduledExecutor(executorId, currentScope, loadedScope, new Set(technicians.map(t => t.id)));
+        } catch (error) {
+            setErr(error instanceof Error ? error.message : "Pilih penugasan tugas.");
+            return;
+        }
+        if (!projectName.trim() || !address.trim()) {
+            setErr("Nama proyek dan alamat wajib diisi.");
+            return;
+        }
+        const coordinates = parseScheduleCoordinates(latitude, longitude);
+        if (!coordinates) {
+            setErr("Isi kedua koordinat yang valid, atau kosongkan keduanya untuk penentuan lokasi saat check-in.");
+            return;
+        }
+        submitInFlight.current = true;
+        setSaving(true);
+        setErr("");
+        try {
+            await createProject({
+                projectName: projectName.trim(),
+                clientName: customer.name,
+                address: address.trim(),
+                latitude: coordinates.latitude,
+                longitude: coordinates.longitude,
+                radius: Math.max(25, Number(radius) || 100),
+                workDate,
+                workType: projectName.trim(),
+                serviceType,
+                contractType: "ONE_TIME",
+                warrantyMonths: defaultWarrantyMonths,
+                scheduledStartTime: startTime || "09:00",
+                executorId: assignedExecutor,
+                expectedCompanyId: customerCompanyId,
+                notes: notes.trim() || undefined,
+            });
+            alert(assignedExecutor === null
+                ? `Jadwal tugas untuk "${customer.name}" (${workDate}) berhasil dibuat sebagai tugas belum ditetapkan. Teknisi aktif perusahaan ini dapat mengambilnya.`
+                : `Jadwal tugas untuk "${customer.name}" berhasil dikirim ke Daftar Tugas Teknisi (${workDate}).`);
+            onScheduled();
+            onClose();
+        } catch (error) {
+            if (error instanceof PartialProjectCreationError) setPartialFailure(true);
+            setErr(error instanceof Error ? error.message : "Gagal menjadwalkan ke teknisi.");
+        } finally {
+            submitInFlight.current = false;
+            setSaving(false);
+        }
+    };
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => { if (!submitInFlight.current) onClose(); }} />
+            <div className="relative bg-white rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+                <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
+                    <div>
+                        <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                            <Send size={16} className="text-blue-600" /> Jadwalkan ke Teknisi
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                            Kirim penugasan lapangan untuk <strong>{customer.name}</strong> ke aplikasi Teknisi
+                        </p>
+                    </div>
+                    <button type="button" aria-label="Tutup penjadwalan" disabled={saving} onClick={onClose} className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 disabled:opacity-50">
+                        <X size={18} />
+                    </button>
+                </div>
+
+                <form onSubmit={handleSubmit} className="p-6 space-y-4 overflow-y-auto">
+                    {err && (
+                        <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                            {err}
+                        </div>
+                    )}
+
+                    <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">Judul Tugas / Pekerjaan</label>
+                        <input
+                            type="text"
+                            value={projectName}
+                            onChange={e => setProjectName(e.target.value)}
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            required
+                        />
+                    </div>
+
+                    <div>
+                        <label htmlFor="assigned-technician" className="block text-xs font-bold text-slate-700 mb-1">Penugasan Teknisi *</label>
+                        <select id="assigned-technician" value={executorId} onChange={e => setExecutorId(e.target.value)}
+                            disabled={saving || techniciansLoading || partialFailure || Boolean(techniciansError) || !currentScope || currentScope !== loadedScope} required
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                            <option value="">{techniciansLoading ? "Memuat teknisi..." : "Pilih penugasan"}</option>
+                            <option value={UNASSIGNED_TASK_OPTION}>Belum ditetapkan. Teknisi dapat mengambil tugas.</option>
+                            {technicians.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                        </select>
+                        {techniciansError && <p role="alert" className="mt-1 text-xs text-red-700">{techniciansError}</p>}
+                        {!techniciansLoading && !techniciansError && technicians.length === 0 && <p className="mt-1 text-xs text-amber-700">Tidak ada teknisi aktif saat ini. Tugas belum ditetapkan dapat diambil setelah teknisi aktif tersedia.</p>}
+                        {executorId === UNASSIGNED_TASK_OPTION && <p className="mt-1 text-xs text-slate-600">Tugas disimpan tanpa penanggung jawab. Teknisi aktif di perusahaan ini dapat mengambil dan mulai mengerjakannya.</p>}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">Jenis Layanan</label>
+                            <select
+                                value={serviceType}
+                                onChange={e => setServiceType(e.target.value as ServiceType)}
+                                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            >
+                                <option value="TERMITE_CONTROL">Anti Rayap (Termite Control)</option>
+                                <option value="GENERAL_PEST_CONTROL">General Pest Control</option>
+                                <option value="RODENT_CONTROL">Rodent Control (Tikus)</option>
+                                <option value="MOSQUITO_CONTROL">Fogging / Nyamuk</option>
+                                <option value="FUMIGATION">Fumigasi</option>
+                                <option value="DISINFECTION">Disinfeksi</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">Tanggal Kunjungan</label>
+                            <input
+                                type="date"
+                                value={workDate}
+                                onChange={e => setWorkDate(e.target.value)}
+                                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                                required
+                            />
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                        <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">Jam Mulai</label>
+                            <input
+                                type="time"
+                                value={startTime}
+                                onChange={e => setStartTime(e.target.value)}
+                                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            />
+                        </div>
+                        <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">Radius Haversine (meter)</label>
+                            <input
+                                type="number"
+                                min={25}
+                                max={5000}
+                                value={radius}
+                                onChange={e => setRadius(Number(e.target.value))}
+                                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            />
+                        </div>
+                    </div>
+
+                    <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">Alamat Lokasi</label>
+                        <textarea
+                            rows={2}
+                            value={address}
+                            onChange={e => setAddress(e.target.value)}
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                            required
+                        />
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2">
+                        <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wide">
+                                Koordinat GPS Check-In
+                            </span>
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                customer.latitude && customer.longitude
+                                    ? "bg-emerald-100 text-emerald-700"
+                                    : "bg-amber-100 text-amber-700"
+                            }`}>
+                                {customer.latitude && customer.longitude ? "Dari Pin Pelanggan" : "Belum ada pin — lokasi ditentukan saat check-in"}
+                            </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                            <input
+                                type="text"
+                                value={latitude}
+                                onChange={e => setLatitude(e.target.value)}
+                                placeholder="Latitude"
+                                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                            />
+                            <input
+                                type="text"
+                                value={longitude}
+                                onChange={e => setLongitude(e.target.value)}
+                                placeholder="Longitude"
+                                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                            />
+                        </div>
+                    </div>
+
+                    <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">Catatan untuk Teknisi</label>
+                        <textarea
+                            rows={2}
+                            value={notes}
+                            onChange={e => setNotes(e.target.value)}
+                            placeholder="Instruksi lapangan, nama PIC, riwayat garansi, dsb."
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                        />
+                    </div>
+
+                    <div className="flex gap-3 pt-2">
+                        <button
+                            type="button"
+                            onClick={onClose}
+                            disabled={saving}
+                            className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-600 text-sm font-semibold hover:bg-slate-200 cursor-pointer"
+                        >
+                            Batal
+                        </button>
+                        <button
+                            type="submit"
+                            disabled={saving || partialFailure || techniciansLoading || Boolean(techniciansError) || !currentScope || currentScope !== loadedScope || !executorId}
+                            className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                            {saving ? <><Loader2 size={14} className="animate-spin" /> Menjadwalkan...</> : <><Send size={14} /> {executorId === UNASSIGNED_TASK_OPTION ? "Buat Tugas Belum Ditetapkan" : "Kirim ke Teknisi"}</>}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    );
+}
+
 // ─── BULK IMPORT PREVIEW MODAL ───────────────────────────────────────────────
 
 interface ImportRow {
     nama: string;
     kontak: string;
     alamat: string;
+    wilayah: string;
+    kategoriProyek: "AR" | "PCO";
+    jenisLayanan: string;
     proyek: string;
-    kategoriProyek: string;
+    garansiTahun: number;
+    tanggalMulai: string;
+    noPH: string;
+    noSPK: string;
+    pestisida: string;
+    marketing: string;
+    riwayatKerjaKontrol: string;
+    sumberSheet: string;
     _status: "ok" | "duplicate" | "error";
     _reason?: string;
+}
+
+interface ImportProgressState {
+    current: number;
+    total: number;
+    phase: string;
 }
 
 function BulkImportPreviewModal({
@@ -854,75 +1355,114 @@ function BulkImportPreviewModal({
     onConfirm,
     onClose,
     importing,
+    progress,
 }: {
     rows: ImportRow[];
     existingNames: Set<string>;
     onConfirm: (validRows: ImportRow[]) => void;
     onClose: () => void;
     importing: boolean;
+    progress: ImportProgressState | null;
 }) {
-    const tagged = useMemo<ImportRow[]>(() => rows.map(r => {
-        if (!r.nama.trim()) return { ...r, _status: "error", _reason: "Nama kosong" };
-        const key = r.nama.trim().toLowerCase();
-        if (existingNames.has(key)) return { ...r, _status: "duplicate", _reason: "Nama sudah ada" };
-        return { ...r, _status: "ok" };
-    }), [rows, existingNames]);
+    const tagged = useMemo<ImportRow[]>(() => {
+        const seenInFile = new Set<string>();
+        return rows.map(r => {
+            if (!r.nama.trim()) return { ...r, _status: "error", _reason: "Nama kosong" };
+            const key = r.nama.trim().toLowerCase().replace(/\s+/g, "_");
+            if (existingNames.has(key)) return { ...r, _status: "duplicate", _reason: "Sudah ada di database" };
+            if (seenInFile.has(key)) return { ...r, _status: "duplicate", _reason: "Duplikat di dalam file" };
+            seenInFile.add(key);
+            return { ...r, _status: "ok" };
+        });
+    }, [rows, existingNames]);
 
-    const okRows = tagged.filter(r => r._status === "ok");
-    const dupRows = tagged.filter(r => r._status === "duplicate");
-    const errRows = tagged.filter(r => r._status === "error");
+    const okRows = useMemo(() => tagged.filter(r => r._status === "ok"), [tagged]);
+    const dupRows = useMemo(() => tagged.filter(r => r._status === "duplicate"), [tagged]);
+    const errRows = useMemo(() => tagged.filter(r => r._status === "error"), [tagged]);
+    const withHistoryCount = useMemo(() => okRows.filter(r => Boolean(r.riwayatKerjaKontrol.trim())).length, [okRows]);
+    const previewSlice = useMemo(() => tagged.slice(0, 100), [tagged]);
+    const progressPct = progress && progress.total > 0 ? Math.min(100, Math.round((progress.current / progress.total) * 100)) : 0;
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={onClose} />
-            <div className="relative bg-white rounded-2xl w-full max-w-3xl shadow-2xl flex flex-col max-h-[88vh]">
+            <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={importing ? undefined : onClose} />
+            <div className="relative bg-white rounded-2xl w-full max-w-4xl shadow-2xl flex flex-col max-h-[88vh]">
                 {/* Header */}
                 <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
                     <div>
                         <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                            <Eye size={16} className="text-blue-600" /> Preview Import Klien
+                            <Eye size={16} className="text-blue-600" /> Pratinjau Impor Pelanggan dan Garansi
                         </h3>
                         <p className="text-xs text-slate-500 mt-0.5">
-                            Periksa data sebelum menyimpan ke sistem
+                            Total {rows.length.toLocaleString("id-ID")} baris terbaca. Impor diproses bertahap, 100 baris per tahap.
                         </p>
                     </div>
-                    <button onClick={onClose} className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100">
+                    <button onClick={onClose} disabled={importing} className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 disabled:opacity-40">
                         <X size={18} />
                     </button>
                 </div>
 
                 {/* Ringkasan */}
-                <div className="px-6 py-3 border-b border-slate-100 flex items-center gap-4 flex-wrap">
+                <div className="px-6 py-3 border-b border-slate-100 flex items-center gap-2.5 flex-wrap">
                     <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-700">
-                        <CheckSquare size={13} /> {okRows.length} siap import
+                        <CheckSquare size={13} /> {okRows.length.toLocaleString("id-ID")} siap diimpor
                     </span>
+                    {withHistoryCount > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-xs font-bold text-blue-700">
+                            <ClipboardCheck size={13} /> {withHistoryCount.toLocaleString("id-ID")} dengan riwayat kerja/kontrol
+                        </span>
+                    )}
                     {dupRows.length > 0 && (
                         <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-xs font-bold text-amber-700">
-                            <AlertTriangle size={13} /> {dupRows.length} duplikat (dilewati)
+                            <AlertTriangle size={13} /> {dupRows.length.toLocaleString("id-ID")} duplikat (dilewati)
                         </span>
                     )}
                     {errRows.length > 0 && (
                         <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-xs font-bold text-red-700">
-                            <AlertCircle size={13} /> {errRows.length} error (dilewati)
+                            <AlertCircle size={13} /> {errRows.length.toLocaleString("id-ID")} tidak valid (dilewati)
                         </span>
                     )}
                 </div>
 
-                {/* Tabel */}
+                {/* Progress Bar saat importing */}
+                {importing && progress && (
+                    <div className="px-6 py-3 bg-blue-50/70 border-b border-blue-100 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-blue-800">
+                            <span className="flex items-center gap-1.5">
+                                <Loader2 size={13} className="animate-spin" /> {progress.phase}
+                            </span>
+                            <span className="font-mono">{progress.current.toLocaleString("id-ID")} / {progress.total.toLocaleString("id-ID")} ({progressPct}%)</span>
+                        </div>
+                        <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
+                            <div
+                                className="h-full bg-blue-600 transition-all duration-200"
+                                style={{ width: `${progressPct}%` }}
+                            />
+                        </div>
+                    </div>
+                )}
+
+                {/* Tabel Preview (maks 100 baris agar tetap ringan) */}
                 <div className="overflow-auto flex-1 px-6 py-3">
-                    <table className="w-full text-left text-xs border-collapse min-w-[600px]">
+                    {tagged.length > 100 && (
+                        <p className="text-[11px] text-slate-500 mb-2">
+                            Menampilkan 100 baris pertama sebagai pratinjau. Seluruh <strong>{okRows.length.toLocaleString("id-ID")}</strong> baris valid akan diimpor setelah konfirmasi.
+                        </p>
+                    )}
+                    <table className="w-full text-left text-xs border-collapse min-w-[760px]">
                         <thead className="sticky top-0 bg-white">
                             <tr className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wide text-[10px]">
                                 <th className="px-3 py-2 rounded-l-lg">Status</th>
-                                <th className="px-3 py-2">Nama</th>
-                                <th className="px-3 py-2">Kontak</th>
+                                <th className="px-3 py-2">Nama Pelanggan</th>
+                                <th className="px-3 py-2">Kontak WA</th>
                                 <th className="px-3 py-2">Alamat</th>
-                                <th className="px-3 py-2">Proyek</th>
-                                <th className="px-3 py-2 rounded-r-lg">Kategori</th>
+                                <th className="px-3 py-2">Garansi</th>
+                                <th className="px-3 py-2">Tgl Mulai</th>
+                                <th className="px-3 py-2 rounded-r-lg">Kat.</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                            {tagged.map((r, i) => (
+                            {previewSlice.map((r, i) => (
                                 <tr key={i} className={
                                     r._status === "ok" ? "bg-white" :
                                     r._status === "duplicate" ? "bg-amber-50/60" : "bg-red-50/60"
@@ -942,16 +1482,17 @@ function BulkImportPreviewModal({
                                             </span>
                                         )}
                                     </td>
-                                    <td className="px-3 py-2 font-medium text-slate-800 max-w-[140px] truncate">{r.nama || "—"}</td>
-                                    <td className="px-3 py-2 text-slate-600 max-w-[100px] truncate">{r.kontak || "—"}</td>
-                                    <td className="px-3 py-2 text-slate-500 max-w-[160px] truncate">{r.alamat || "—"}</td>
-                                    <td className="px-3 py-2 text-slate-600 max-w-[120px] truncate">{r.proyek || "—"}</td>
+                                    <td className="px-3 py-2 font-medium text-slate-800 max-w-[160px] truncate" title={r.nama}>{r.nama || "—"}</td>
+                                    <td className="px-3 py-2 text-slate-600 max-w-[110px] truncate font-mono text-[11px]">{r.kontak || "—"}</td>
+                                    <td className="px-3 py-2 text-slate-500 max-w-[190px] truncate" title={r.alamat}>{r.alamat || "—"}</td>
+                                    <td className="px-3 py-2 text-slate-700 whitespace-nowrap font-mono">{r.garansiTahun > 0 ? `${r.garansiTahun} Thn` : "—"}</td>
+                                    <td className="px-3 py-2 text-slate-600 whitespace-nowrap font-mono text-[11px]">{r.tanggalMulai || "—"}</td>
                                     <td className="px-3 py-2">
                                         <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                            r.kategoriProyek.toUpperCase() === "AR"
+                                            r.kategoriProyek === "AR"
                                                 ? "bg-purple-100 text-purple-700"
                                                 : "bg-cyan-100 text-cyan-700"
-                                        }`}>{r.kategoriProyek.toUpperCase() === "AR" ? "AR" : "PCO"}</span>
+                                        }`}>{r.kategoriProyek}</span>
                                     </td>
                                 </tr>
                             ))}
@@ -961,15 +1502,17 @@ function BulkImportPreviewModal({
 
                 {/* Footer */}
                 <div className="px-6 py-4 border-t border-slate-100 flex gap-3">
-                    <button onClick={onClose} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-600 text-sm font-medium hover:bg-slate-200">
+                    <button onClick={onClose} disabled={importing} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-600 text-sm font-medium hover:bg-slate-200 disabled:opacity-40 cursor-pointer">
                         Batal
                     </button>
                     <button
                         onClick={() => onConfirm(okRows)}
                         disabled={okRows.length === 0 || importing}
-                        className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-2"
+                        className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
                     >
-                        {importing ? <><Loader2 size={13} className="animate-spin" /> Menyimpan...</> : <><CheckSquare size={13} /> Import {okRows.length} Klien</>}
+                        {importing
+                            ? <><Loader2 size={13} className="animate-spin" /> Menyimpan data...</>
+                            : <><CheckSquare size={13} /> Impor {okRows.length.toLocaleString("id-ID")} Pelanggan</>}
                     </button>
                 </div>
             </div>
@@ -1074,7 +1617,7 @@ function ManualCustomerModal({
                             required
                             value={name}
                             onChange={e => setName(e.target.value)}
-                            placeholder="Contoh: RS PON Prof. Dr. dr. Mahar Mardjono"
+                            placeholder="Contoh: Rumah Sakit Sehat"
                             className="w-full px-3 py-2 border border-slate-200 rounded-xl"
                         />
                     </div>
@@ -1168,43 +1711,105 @@ function ManualCustomerModal({
 
 export type CustomerHubTab = "master" | "garansi" | "analisis" | "pengaturan";
 
-export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: CustomerHubTab } = {}) {
+export function CustomersPage({ initialSubTab = "master", onTaskScheduled }: { initialSubTab?: CustomerHubTab; onTaskScheduled?: () => void } = {}) {
     const { user } = useAuthStore();
-    const [hubTab, setHubTab] = useState<CustomerHubTab>(initialSubTab);
+    const [hubTab, setHubTab] = useState<CustomerHubTab>(
+        initialSubTab === "analisis" ? "master" : initialSubTab === "pengaturan" ? "garansi" : initialSubTab
+    );
     const [onlyMissingPin, setOnlyMissingPin] = useState(false);
+    const [serviceFilter, setServiceFilter] = useState<"ALL" | "AR" | "PCO">("ALL");
+    const [showReminderSettings, setShowReminderSettings] = useState(false);
     const [customerViewMode, setCustomerViewMode] = useState<'card' | 'table'>('card');
-    const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
     const [contractReminderEnabled, setContractReminderEnabled] = useState(true);
     const [reminderDays1, setReminderDays1] = useState(14);
     const [reminderDays2, setReminderDays2] = useState(30);
     const [reminderSaved, setReminderSaved] = useState(false);
 
     useEffect(() => {
-        setHubTab(initialSubTab);
+        if (initialSubTab === "analisis") {
+            setHubTab("master");
+        } else if (initialSubTab === "pengaturan") {
+            setHubTab("garansi");
+            setShowReminderSettings(true);
+        } else {
+            setHubTab(initialSubTab);
+        }
     }, [initialSubTab]);
     const [quotations, setQuotations] = useState<Quotation[]>([]);
+    const [fieldProjects, setFieldProjects] = useState<any[]>([]);
     const [checklists, setChecklists] = useState<(ControlChecklist & { customerId: string })[]>([]);
     const [loading, setLoading] = useState(true);
     const [searchQ, setSearchQ] = useState("");
     const [page, setPage] = useState(1);
+    const [pageSize, setPageSize] = useState<number>(10);
     const [expandedId, setExpandedId] = useState<string | null>(null);
     const [sortBy, setSortBy] = useState<"date" | "name" | "deal" | "area">("date");
     const [filterWarranty, setFilterWarranty] = useState(false);
     const [checklistTarget, setChecklistTarget] = useState<DerivedCustomer | null>(null);
     const [editCustomerTarget, setEditCustomerTarget] = useState<DerivedCustomer | null>(null);
+    const [scheduleTarget, setScheduleTarget] = useState<{customer: DerivedCustomer; companyId: string; actorId: string} | null>(null);
+    const [scheduleDataScope, setScheduleDataScope] = useState<string | null>(null);
+    const loadGeneration = useRef(0);
     const [showAddManualModal, setShowAddManualModal] = useState(false);
     const [importPreviewRows, setImportPreviewRows] = useState<ImportRow[] | null>(null);
     const [isImporting, setIsImporting] = useState(false);
+    const [importProgress, setImportProgress] = useState<ImportProgressState | null>(null);
 
     const downloadTemplate = () => {
         const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.aoa_to_sheet([
-            ["Nama", "Kontak", "Alamat", "Proyek", "KategoriProyek"],
-            ["PT Contoh Klien", "0812-3456-7890", "Jl. Contoh No. 1, Jakarta Selatan", "Pengendalian Rayap Gedung", "AR"],
-            ["CV Maju Bersama", "0857-9876-5432", "Jl. Raya No. 5, Tangerang", "Pest Control Rutin", "PCO"],
+        const wsData = XLSX.utils.aoa_to_sheet([
+            [
+                "NamaPelanggan", "KontakWA", "AlamatLokasi", "Wilayah", "Kategori",
+                "JenisLayanan", "Proyek", "GaransiTahun", "TanggalMulai",
+                "NoPH", "NoSPK", "Pestisida", "Marketing", "RiwayatKerjaKontrol", "SumberSheet",
+            ],
+            [
+                "[Contoh] PT Guci Emas Pratama", "0812-3456-7890",
+                "Jl. Ganda Sasmita No. 1, Serua, Ciputat, Tangerang Selatan", "Tangerang Selatan",
+                "AR", "anti_rayap_injeksi", "Pasca Konstruksi (Hapus baris contoh sebelum impor)",
+                3, "2025-01-15", "0101/GP-PCO/PH/I/25", "0050/GP-PCO/KK/I/25",
+                "Cypergard 100 EC", "Kantor", "[2025-02-15] Kontrol berkala 1: Tidak ditemukan rayap aktif", "Template",
+            ],
         ]);
-        XLSX.utils.book_append_sheet(wb, ws, "Template_Klien");
-        XLSX.writeFile(wb, "Template_Import_Klien.xlsx");
+        const wsGuide = XLSX.utils.aoa_to_sheet([
+            ["Nama Kolom", "Wajib?", "Format / Nilai Valid", "Keterangan"],
+            ["NamaPelanggan", "Wajib", "Teks", "Nama pemilik / perusahaan pelanggan"],
+            ["KontakWA", "Opsional", "Teks nomor HP/Telp", "Nomor WhatsApp atau telepon PIC lokasi"],
+            ["AlamatLokasi", "Wajib", "Teks alamat lengkap", "Alamat proyek / rumah tinggal untuk pemetaan wilayah"],
+            ["Wilayah", "Opsional", "Teks", "Contoh: Jakarta Selatan, Tangerang Selatan, Bekasi, Bogor"],
+            ["Kategori", "Wajib", "AR atau PCO", "AR = Anti Rayap, PCO = Pest Control"],
+            ["JenisLayanan", "Opsional", "Kode layanan", "anti_rayap_injeksi, anti_rayap_soil, anti_rayap_baiting, pest_umum, pest_rodent, pest_fogging"],
+            ["Proyek", "Opsional", "Teks deskripsi", "Contoh: Paska Konstruksi, Pra Konstruksi, Retreatment"],
+            ["GaransiTahun", "Opsional", "Angka bulat (0-10)", "Durasi garansi dalam tahun (isi 0 jika non-garansi)"],
+            ["TanggalMulai", "Opsional", "YYYY-MM-DD", "Tanggal mulai/selesai proyek (contoh: 2025-01-15)"],
+            ["NoPH", "Opsional", "Teks", "Nomor surat Penawaran Harga (jika ada)"],
+            ["NoSPK", "Opsional", "Teks", "Nomor Kontrak Kerja / SPK (jika ada)"],
+            ["Pestisida", "Opsional", "Teks", "Nama chemical / pestisida yang diaplikasikan"],
+            ["Marketing", "Opsional", "Teks", "Nama surveyor, marketing, atau sumber relasi"],
+            ["RiwayatKerjaKontrol", "Opsional", "Teks ringkasan", "Catatan pekerjaan & hasil kontrol berkala (otomatis masuk tab Kontrol)"],
+            ["SumberSheet", "Opsional", "Teks", "Penanda asal arsip/sheet data"],
+        ]);
+        XLSX.utils.book_append_sheet(wb, wsData, "Data_Pelanggan");
+        XLSX.utils.book_append_sheet(wb, wsGuide, "Panduan_Kolom");
+        XLSX.writeFile(wb, "Template_Bulk_Import_Pelanggan_Fieldwork.xlsx");
+    };
+
+    const normalizeExcelDate = (raw: unknown): string => {
+        if (!raw) return "";
+        if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+            return raw.toISOString().slice(0, 10);
+        }
+        const s = String(raw).trim();
+        if (!s) return "";
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+        const dmy = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/);
+        if (dmy) {
+            const yr = dmy[3].length === 2 ? (Number(dmy[3]) >= 70 ? `19${dmy[3]}` : `20${dmy[3]}`) : dmy[3];
+            return `${yr}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+        }
+        const parsed = new Date(s);
+        if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
+        return "";
     };
 
     const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1214,57 +1819,172 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
         const reader = new FileReader();
         reader.onload = (evt) => {
             try {
-                const wb = XLSX.read(evt.target?.result, { type: "binary" });
-                const ws = wb.Sheets[wb.SheetNames[0]];
-                const data = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws);
-                if (data.length === 0) { alert("File kosong atau format tidak sesuai."); return; }
-                if (data.length > 500) { alert("Maksimal 500 baris per import."); return; }
-                const rows: ImportRow[] = data.map(row => ({
-                    nama: String(row["Nama"] || "").trim(),
-                    kontak: String(row["Kontak"] || "").trim(),
-                    alamat: String(row["Alamat"] || "").trim(),
-                    proyek: String(row["Proyek"] || "Penawaran Harga").trim(),
-                    kategoriProyek: String(row["KategoriProyek"] || "PCO").trim(),
-                    _status: "ok",
-                }));
+                const wb = XLSX.read(evt.target?.result, { type: "array", cellDates: true });
+                const sheetName = wb.SheetNames.includes("Data_Pelanggan")
+                    ? "Data_Pelanggan"
+                    : wb.SheetNames[0];
+                const ws = wb.Sheets[sheetName];
+                const data = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: "" });
+                if (data.length === 0) {
+                    alert("File kosong atau format tidak sesuai.");
+                    return;
+                }
+                const rows: ImportRow[] = data
+                    .map(row => {
+                        const nama = String(row["NamaPelanggan"] ?? row["Nama"] ?? "").trim();
+                        const katRaw = String(row["Kategori"] ?? row["KategoriProyek"] ?? "AR").trim().toUpperCase();
+                        const kategoriProyek: "AR" | "PCO" = katRaw === "PCO" ? "PCO" : "AR";
+                        const jenisRaw = String(row["JenisLayanan"] ?? "").trim();
+                        const jenisLayanan = jenisRaw || (kategoriProyek === "AR" ? "anti_rayap_injeksi" : "pest_umum");
+                        const garansiRaw = Number(row["GaransiTahun"] ?? 0);
+                        return {
+                            nama,
+                            kontak: String(row["KontakWA"] ?? row["Kontak"] ?? "").trim(),
+                            alamat: String(row["AlamatLokasi"] ?? row["Alamat"] ?? "").trim(),
+                            wilayah: String(row["Wilayah"] ?? "").trim(),
+                            kategoriProyek,
+                            jenisLayanan,
+                            proyek: String(row["Proyek"] ?? (kategoriProyek === "AR" ? "Anti Rayap" : "Pest Control")).trim(),
+                            garansiTahun: Number.isFinite(garansiRaw) && garansiRaw >= 0 ? Math.round(garansiRaw) : 0,
+                            tanggalMulai: normalizeExcelDate(row["TanggalMulai"]),
+                            noPH: String(row["NoPH"] ?? "").trim(),
+                            noSPK: String(row["NoSPK"] ?? "").trim(),
+                            pestisida: String(row["Pestisida"] ?? "").trim(),
+                            marketing: String(row["Marketing"] ?? "").trim(),
+                            riwayatKerjaKontrol: String(row["RiwayatKerjaKontrol"] ?? "").trim(),
+                            sumberSheet: String(row["SumberSheet"] ?? "").trim(),
+                            _status: "ok" as const,
+                        };
+                    })
+                    .filter(r => r.nama && !r.nama.toLowerCase().startsWith("[contoh]"));
+
+                if (rows.length === 0) {
+                    alert("Tidak ada baris pelanggan valid yang ditemukan (baris [Contoh] dilewati otomatis).");
+                    return;
+                }
                 setImportPreviewRows(rows);
             } catch (err) {
                 alert(`Gagal membaca file: ${err instanceof Error ? err.message : String(err)}`);
             }
         };
-        reader.readAsBinaryString(file);
+        reader.readAsArrayBuffer(file);
     };
 
     const handleConfirmImport = async (validRows: ImportRow[]) => {
         if (!user?.companyId) return;
         setIsImporting(true);
+        const BATCH_SIZE = 100;
+        const nowIso = new Date().toISOString();
+        let importedCustomers = 0;
+        let importedChecklists = 0;
+
         try {
-            const insertPayload = validRows.map(row => ({
-                company_id: user.companyId,
-                marketing_uid: user.uid,
-                status: "draft",
-                payload: {
-                    kepadaNama: row.nama,
-                    kepadaKontak: row.kontak,
-                    kepadaAlamat: row.alamat,
-                    perihal: row.proyek,
-                    kategori: row.kategoriProyek.toUpperCase() === "AR" ? "AR" : "PCO",
-                    tipeKontrak: "ONE_TIME",
-                    tanggal: new Date().toISOString(),
-                    companyId: user.companyId,
-                    marketingUid: user.uid,
-                    status: "draft",
+            // 1. Insert ke public.quotations per batch 100 baris (status = "deal" agar garansi & riwayat tampil)
+            for (let i = 0; i < validRows.length; i += BATCH_SIZE) {
+                const chunk = validRows.slice(i, i + BATCH_SIZE);
+                setImportProgress({
+                    current: Math.min(i + chunk.length, validRows.length),
+                    total: validRows.length,
+                    phase: `Menyimpan data pelanggan (tahap ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(validRows.length / BATCH_SIZE)})...`,
+                });
+
+                const insertPayload = chunk.map((row, idx) => {
+                    const startDateIso = row.tanggalMulai
+                        ? new Date(`${row.tanggalMulai}T08:00:00.000Z`).toISOString()
+                        : nowIso;
+                    const noSurat = row.noPH || row.noSPK || `IMP-${new Date().getFullYear()}-${String(i + idx + 1).padStart(4, "0")}`;
+                    const notesParts = [
+                        row.noSPK ? `SPK: ${row.noSPK}` : "",
+                        row.pestisida ? `Pestisida: ${row.pestisida}` : "",
+                        row.sumberSheet ? `Arsip: ${row.sumberSheet}` : "",
+                        row.riwayatKerjaKontrol ? `Riwayat: ${row.riwayatKerjaKontrol}` : "",
+                    ].filter(Boolean);
+
+                    return {
+                        company_id: user.companyId,
+                        marketing_uid: user.uid,
+                        status: "deal",
+                        payload: {
+                            noSurat,
+                            stage: "OFFICIAL",
+                            kepadaNama: row.nama,
+                            kepadaWa: row.kontak || undefined,
+                            kepadaAlamatLines: row.alamat ? [row.alamat] : [],
+                            perihal: row.proyek || (row.kategoriProyek === "AR" ? "Anti Rayap" : "Pest Control"),
+                            kategori: row.kategoriProyek,
+                            jenisLayanan: row.jenisLayanan || (row.kategoriProyek === "AR" ? "anti_rayap_injeksi" : "pest_umum"),
+                            garansiTahun: row.garansiTahun > 0 ? row.garansiTahun : undefined,
+                            jenisGaransi: row.garansiTahun > 0
+                                ? (row.kategoriProyek === "AR" ? "Garansi Anti Rayap" : "Garansi Layanan")
+                                : undefined,
+                            tipeKontrak: "ONE_TIME",
+                            tanggal: startDateIso,
+                            dealAt: startDateIso,
+                            marketingNama: row.marketing || user.name || "Arsip Import",
+                            marketingUid: user.uid,
+                            companyId: user.companyId,
+                            status: "deal",
+                            notesMarketing: notesParts.join(" | ") || undefined,
+                        },
+                    };
+                });
+
+                const { error } = await supabase.from("quotations").insert(insertPayload);
+                if (error) throw error;
+                importedCustomers += chunk.length;
+            }
+
+            // 2. Insert riwayat kerja / kontrol ke public.customer_checklists per batch 100 baris
+            const checklistRows = validRows.filter(r => Boolean(r.riwayatKerjaKontrol.trim()));
+            for (let i = 0; i < checklistRows.length; i += BATCH_SIZE) {
+                const chunk = checklistRows.slice(i, i + BATCH_SIZE);
+                setImportProgress({
+                    current: Math.min(i + chunk.length, checklistRows.length),
+                    total: checklistRows.length,
+                    phase: `Menyimpan riwayat kerja/kontrol (tahap ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(checklistRows.length / BATCH_SIZE)})...`,
+                });
+
+                const clPayload = chunk.map((row, idx) => {
+                    const custKey = row.nama.trim().toLowerCase().replace(/\s+/g, "_");
+                    const dateIso = row.tanggalMulai
+                        ? new Date(`${row.tanggalMulai}T08:00:00.000Z`).toISOString()
+                        : nowIso;
+                    return {
+                        id: `imp_cl_${Date.now()}_${i + idx}_${Math.random().toString(36).slice(2, 6)}`,
+                        company_id: user.companyId,
+                        payload: {
+                            customerId: custKey,
+                            tanggal: dateIso,
+                            teknisi: row.marketing || "Arsip Import",
+                            catatan: row.riwayatKerjaKontrol,
+                            hasilKontrol: "baik",
+                        },
+                    };
+                });
+
+                const { error: clErr } = await supabase.from("customer_checklists").insert(clPayload);
+                if (clErr) {
+                    console.warn("[BulkImport] Sebagian riwayat kontrol dilewati:", clErr.message);
+                    break;
                 }
-            }));
-            const { error } = await supabase.from('quotations').insert(insertPayload);
-            if (error) throw error;
+                importedChecklists += chunk.length;
+            }
+
             setImportPreviewRows(null);
-            alert(`Berhasil mengimpor ${validRows.length} data klien.`);
+            setImportProgress(null);
+            alert(
+                `Berhasil mengimpor ${importedCustomers.toLocaleString("id-ID")} data pelanggan` +
+                (importedChecklists > 0 ? ` beserta ${importedChecklists.toLocaleString("id-ID")} catatan riwayat kerja/kontrol.` : ".")
+            );
             load();
         } catch (err) {
-            alert(`Gagal import: ${err instanceof Error ? err.message : String(err)}`);
+            alert(
+                `Impor terhenti setelah ${importedCustomers.toLocaleString("id-ID")} pelanggan: ` +
+                `${err instanceof Error ? err.message : String(err)}`
+            );
         } finally {
             setIsImporting(false);
+            setImportProgress(null);
         }
     };
 
@@ -1273,42 +1993,99 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
 
     const load = async () => {
         if (!user) return;
+        const generation = ++loadGeneration.current;
+        const scope = `${user.uid}:${user.companyId}`;
+        const isCurrentLoad = () => {
+            const current = useAuthStore.getState().user;
+            return generation === loadGeneration.current && current?.uid === user.uid && current?.companyId === user.companyId;
+        };
         setLoading(true);
+        setScheduleDataScope(null);
         try {
-            // Load quotations — this is the primary data source
-            const quotesData = await getQuotations({
-                companyId: user.companyId,
-                byUid: canSeeAll ? undefined : user.uid,
-            });
+            // Load field projects & work reports + manual customer records
+            const [quotesData, projRes, mergedProjects] = await Promise.all([
+                getQuotations({
+                    companyId: user.companyId,
+                    byUid: canSeeAll ? undefined : user.uid,
+                }).catch(() => [] as Quotation[]),
+                supabase
+                    .from("projects")
+                    .select("id, client_name, project_name, address, latitude, longitude, service_type, warranty_months, work_date, created_at, work_reports(id, status, check_in_at)")
+                    .eq("company_id", user.companyId)
+                    .order("created_at", { ascending: false })
+                    .limit(300),
+                resolveProjectCompanyId(user, useAuthStore.getState().activeCompanyId) === user.companyId ? fetchMyProjects().catch(() => []) : Promise.resolve([]),
+            ]);
+            if (!isCurrentLoad()) return;
             setQuotations(quotesData);
-        } catch (err) {
-            console.error("[CustomersPage] load quotations error:", err);
-        }
 
-        // Load checklists separately — don't block quotations if this fails
-        try {
-            const checkSnap = await getDocs(
-                query(collection(db, "customerChecklists"), where("companyId", "==", user.companyId))
-            );
-            setChecklists(checkSnap.docs.map(d => {
-                const x = d.data();
-                return {
-                    id: d.id, customerId: x.customerId as string,
-                    tanggal: (x.tanggal as Timestamp).toDate(),
-                    teknisi: x.teknisi as string,
-                    catatan: (x.catatan as string) ?? "",
-                    hasilKontrol: x.hasilKontrol as ControlChecklist["hasilKontrol"],
-                };
+            const dbRows = projRes.data || [];
+            const fallbackRows = mergedProjects.map(mp => ({
+                id: mp.id,
+                client_name: mp.clientName || mp.projectName,
+                project_name: mp.projectName,
+                address: mp.address,
+                latitude: mp.latitude,
+                longitude: mp.longitude,
+                service_type: mp.serviceType,
+                warranty_months: mp.warrantyMonths,
+                work_date: mp.workDate,
+                created_at: mp.createdAt,
             }));
-        } catch {
-            // customerChecklists collection may not exist yet — silently ignore
-            setChecklists([]);
+            const seenIds = new Set(dbRows.map((r: any) => String(r.id)));
+            const combinedProjects = [
+                ...dbRows,
+                ...fallbackRows.filter(f => !seenIds.has(String(f.id))),
+            ];
+            setFieldProjects(combinedProjects);
+            setScheduleDataScope(scope);
+        } catch (err) {
+            console.error("[CustomersPage] load projects error:", err);
         }
 
-        setLoading(false);
+        // Load checklists separately with pagination (>1000 rows) — don't block quotations if this fails
+        try {
+            const allCl: (ControlChecklist & { customerId: string })[] = [];
+            const CL_PAGE_SIZE = 1000;
+            for (let p = 0; p < 10; p++) {
+                const { data: clData, error: clErr } = await supabase
+                    .from("customer_checklists")
+                    .select("id, payload, created_at")
+                    .eq("company_id", user.companyId)
+                    .range(p * CL_PAGE_SIZE, (p + 1) * CL_PAGE_SIZE - 1);
+                if (!isCurrentLoad()) return;
+                if (clErr || !clData || clData.length === 0) break;
+                for (const row of clData as any[]) {
+                    const x = row.payload || {};
+                    const history = readControlHistory(x, row.created_at);
+                    if (!history.tanggal) continue;
+                    allCl.push({
+                        id: String(row.id), customerId: String(x.customerId || ""),
+                        ...history, tanggal: history.tanggal,
+                    });
+                }
+                if (clData.length < CL_PAGE_SIZE) break;
+            }
+            if (isCurrentLoad()) setChecklists(allCl);
+        } catch {
+            if (isCurrentLoad()) setChecklists([]);
+        }
+
+        if (isCurrentLoad()) setLoading(false);
     };
 
     useEffect(() => { load(); }, [user]);
+
+    const openSchedule = (customer: DerivedCustomer) => {
+        const current = useAuthStore.getState();
+        if (!user || current.user?.uid !== user.uid || current.user?.companyId !== user.companyId
+            || scheduleDataScope !== `${user.uid}:${user.companyId}`
+            || resolveProjectCompanyId(current.user, current.activeCompanyId) !== user.companyId) {
+            alert('Daftar pelanggan tidak sesuai dengan sesi perusahaan saat ini. Muat ulang sebelum menjadwalkan.');
+            return;
+        }
+        setScheduleTarget({ customer, companyId: user.companyId, actorId: user.uid });
+    };
 
     const customerMap = useMemo(() => {
         const map = new Map<string, DerivedCustomer>();
@@ -1338,7 +2115,7 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
 
             const jasa = LAYANAN_CONFIG[q.jenisLayanan]?.label.split("—")[1]?.trim() ?? q.jenisLayanan;
             c.services.push({
-                noSurat: q.noSurat, kategori: q.kategori,
+                source: "quotation", noSurat: q.noSurat, kategori: q.kategori,
                 jenisLayanan: jasa, tanggal: q.tanggal,
                 status: q.status, marketingNama: q.marketingNama,
                 garansiTahun: q.garansiTahun, jenisGaransi: q.jenisGaransi,
@@ -1346,18 +2123,17 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
             if (!c.jasaDigunakan.includes(jasa)) c.jasaDigunakan.push(jasa);
 
             if (q.status === "deal") {
-                c.totalDeal++;
                 const dealDate = (q as any).dealAt instanceof Date ? (q as any).dealAt : null;
                 if (dealDate && (!c.lastServiceDate || dealDate > c.lastServiceDate)) {
                     c.lastServiceDate = dealDate;
                 }
-                if (q.garansiTahun && q.garansiTahun > 0 && dealDate) {
-                    const expiredAt = new Date(dealDate);
-                    expiredAt.setFullYear(expiredAt.getFullYear() + q.garansiTahun);
+                const warrantyMonths = warrantyToTotalMonths(q.garansiNilai ?? q.garansiTahun ?? 0, q.garansiUnit ?? "tahun");
+                if (warrantyMonths > 0 && dealDate && !Number.isNaN(dealDate.getTime())) {
+                    const expiredAt = addCalendarMonths(dealDate, warrantyMonths);
                     const daysRemaining = Math.ceil((expiredAt.getTime() - now.getTime()) / 86400000);
                     const w: WarrantyInfo = {
                         quotationId: q.id, noSurat: q.noSurat,
-                        garansiTahun: q.garansiTahun, jenisGaransi: q.jenisGaransi,
+                        garansiTahun: warrantyMonths / 12, garansiBulan: warrantyMonths, jenisGaransi: q.jenisGaransi || (q.kategori === "AR" ? "Anti Rayap" : "Garansi Layanan"),
                         dealAt: dealDate, expiredAt,
                         isActive: daysRemaining > 0, daysRemaining: Math.max(0, daysRemaining),
                     };
@@ -1378,13 +2154,118 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
             if (c.wilayah === "Tidak Diketahui" && c.address) c.wilayah = extractWilayah(c.address);
         });
 
+        fieldProjects.forEach((p: any) => {
+            const cName = String(p.client_name || p.project_name || "").trim();
+            if (!cName) return;
+            const key = cName.toLowerCase().replace(/\s+/g, "_");
+            const isTermite = p.service_type === "TERMITE_CONTROL";
+            const svcLabel = isTermite ? "Anti Rayap" : "Pest Control";
+            const reportRows = Array.isArray(p.work_reports) ? p.work_reports : p.work_reports ? [p.work_reports] : [];
+            const matchingReports = reportRows.map((r: any) => ({
+                id: r.id, status: r.status, checkInAt: r.check_in_at,
+                serviceType: p.service_type,
+                executorName: "Tim Teknisi Lapangan", customerPhone: "", customerName: undefined,
+            }));
+            const executorLabel = matchingReports[0]?.executorName || "Tim Teknisi Lapangan";
+            const customerPhone = matchingReports.find(r => r.customerPhone)?.customerPhone || "";
+            const picName = matchingReports.find(r => r.customerName)?.customerName || undefined;
+            const visitDate = p.work_date ? new Date(p.work_date) : p.created_at ? new Date(p.created_at) : new Date();
+            const warrantyMonths = Number(p.warranty_months || 0);
+            const warrantyYears = warrantyMonths / 12;
+
+            let warrantyObj: WarrantyInfo | null = null;
+            if (warrantyYears > 0 && matchingReports.some((r: any) => ["COMPLETED", "REVIEWED"].includes(r.status))) {
+                const expiredAt = addCalendarMonths(visitDate, warrantyMonths);
+                const daysRemaining = Math.ceil((expiredAt.getTime() - now.getTime()) / 86400000);
+                warrantyObj = {
+                    quotationId: String(p.id),
+                    noSurat: `LKP-${String(p.id).slice(0, 6).toUpperCase()}`,
+                    garansiTahun: warrantyYears,
+                    garansiBulan: warrantyMonths,
+                    jenisGaransi: isTermite ? "Garansi Anti Rayap" : "Garansi Layanan",
+                    dealAt: visitDate,
+                    expiredAt,
+                    isActive: daysRemaining > 0,
+                    daysRemaining: Math.max(0, daysRemaining),
+                };
+            }
+
+            if (!map.has(key)) {
+                const addr = String(p.address || "").trim();
+                const serviceEntries: ServiceRecord[] = matchingReports.length > 0
+                    ? matchingReports.map((rep, idx) => ({
+                        source: "project", noSurat: `LKP-${String(rep.id || p.id).slice(0, 6).toUpperCase()}-${idx + 1}`,
+                        kategori: rep.serviceType === "TERMITE_CONTROL" ? "AR" : "PCO",
+                        jenisLayanan: rep.serviceType === "TERMITE_CONTROL" ? "Anti Rayap" : "Pest Control",
+                        tanggal: rep.checkInAt ? new Date(rep.checkInAt) : visitDate,
+                        status: customerWorkStatus(rep.status),
+                        marketingNama: rep.executorName || executorLabel,
+                        garansiTahun: warrantyYears > 0 ? warrantyYears : undefined,
+                        jenisGaransi: isTermite ? "Anti Rayap" : undefined,
+                    }))
+                    : [{
+                        source: "project", noSurat: `LKP-${String(p.id).slice(0, 6).toUpperCase()}`,
+                        kategori: isTermite ? "AR" : "PCO",
+                        jenisLayanan: svcLabel,
+                        tanggal: visitDate,
+                        status: "unknown",
+                        marketingNama: executorLabel,
+                        garansiTahun: warrantyYears > 0 ? warrantyYears : undefined,
+                        jenisGaransi: isTermite ? "Anti Rayap" : undefined,
+                    }];
+
+                map.set(key, {
+                    id: key,
+                    name: cName,
+                    address: addr,
+                    addressFull: addr ? [addr] : [],
+                    up: picName,
+                    wa: customerPhone,
+                    wilayah: extractWilayah(addr),
+                    latitude: typeof p.latitude === "number" && p.latitude !== 0 ? p.latitude : undefined,
+                    longitude: typeof p.longitude === "number" && p.longitude !== 0 ? p.longitude : undefined,
+                    services: serviceEntries,
+                    totalQuotations: serviceEntries.length,
+                    totalDeal: serviceEntries.filter(s => s.status === "deal").length,
+                    lastServiceDate: serviceEntries[0]?.tanggal ?? visitDate,
+                    jasaDigunakan: [svcLabel],
+                    warranties: warrantyObj ? [warrantyObj] : [],
+                    activeWarranty: warrantyObj && warrantyObj.isActive ? warrantyObj : null,
+                    checklists: [],
+                    needsAdminDetails: !picName && !customerPhone,
+                });
+            } else {
+                const existing = map.get(key)!;
+                if (!existing.latitude && typeof p.latitude === "number" && p.latitude !== 0) existing.latitude = p.latitude;
+                if (!existing.longitude && typeof p.longitude === "number" && p.longitude !== 0) existing.longitude = p.longitude;
+                if (!existing.up && picName) existing.up = picName;
+                if (!existing.wa && customerPhone) existing.wa = customerPhone;
+                if (!existing.jasaDigunakan.includes(svcLabel)) existing.jasaDigunakan.push(svcLabel);
+                existing.services.push({
+                    source: "project", noSurat: `LKP-${String(p.id).slice(0, 6).toUpperCase()}`,
+                    kategori: isTermite ? "AR" : "PCO",
+                    jenisLayanan: svcLabel,
+                    tanggal: visitDate,
+                    status: customerWorkStatus(matchingReports[0]?.status),
+                    marketingNama: executorLabel,
+                    garansiTahun: warrantyYears > 0 ? warrantyYears : undefined,
+                });
+                existing.totalDeal = existing.services.filter(s => s.noSurat.startsWith("LKP-") && s.status === "deal").length;
+                existing.totalQuotations = existing.services.length;
+                if (warrantyObj && existing.warranties.length === 0) {
+                    existing.warranties.push(warrantyObj);
+                    if (warrantyObj.isActive) existing.activeWarranty = warrantyObj;
+                }
+            }
+        });
+
         checklists.forEach(cl => {
             const c = map.get(cl.customerId);
             if (c) c.checklists.push(cl);
         });
 
         return map;
-    }, [quotations, checklists]);
+    }, [quotations, fieldProjects, checklists]);
 
     const missingPinCustomers = useMemo(
         () => Array.from(customerMap.values()).filter(c => !c.latitude || !c.longitude),
@@ -1393,6 +2274,17 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
 
     const customers = useMemo(() => {
         let result = Array.from(customerMap.values());
+        if (serviceFilter === "AR") {
+            result = result.filter(c =>
+                c.services.some(s => s.kategori === "AR") ||
+                c.jasaDigunakan.some(j => j.toLowerCase().includes("rayap"))
+            );
+        } else if (serviceFilter === "PCO") {
+            result = result.filter(c =>
+                c.services.some(s => s.kategori === "PCO") ||
+                c.jasaDigunakan.some(j => !j.toLowerCase().includes("rayap"))
+            );
+        }
         if (filterWarranty) result = result.filter(c => c.activeWarranty?.isActive);
         if (onlyMissingPin) result = result.filter(c => !c.latitude || !c.longitude);
         const s = debouncedSearch.trim().toLowerCase();
@@ -1409,23 +2301,31 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
             : (b.services[0]?.tanggal?.getTime() ?? 0) - (a.services[0]?.tanggal?.getTime() ?? 0)
         );
         return result;
-    }, [customerMap, filterWarranty, onlyMissingPin, debouncedSearch, sortBy]);
+    }, [customerMap, serviceFilter, filterWarranty, onlyMissingPin, debouncedSearch, sortBy]);
     const pagedCustomers = useMemo(
-        () => customers.slice((page - 1) * CUSTOMER_PAGE_SIZE, page * CUSTOMER_PAGE_SIZE),
-        [customers, page],
+        () => customers.slice((page - 1) * pageSize, page * pageSize),
+        [customers, page, pageSize],
     );
-    const customerTotalPages = Math.max(1, Math.ceil(customers.length / CUSTOMER_PAGE_SIZE));
+    const customerTotalPages = Math.max(1, Math.ceil(customers.length / pageSize));
     useEffect(() => {
         if (page > customerTotalPages) setPage(customerTotalPages);
     }, [page, customerTotalPages]);
 
-    const { totalCustomers, withDeal, activeWarranties, expiringWarranties } = useMemo(() => {
+    const { totalCustomers, activeWarranties, expiringWarranties, arCustomerCount, pcoCustomerCount, pinnedCustomerCount } = useMemo(() => {
         const allCustomers = Array.from(customerMap.values());
         return {
             totalCustomers: customerMap.size,
-            withDeal: allCustomers.filter(c => c.totalDeal > 0).length,
             activeWarranties: allCustomers.filter(c => c.activeWarranty?.isActive).length,
             expiringWarranties: allCustomers.filter(c => c.activeWarranty?.isActive && c.activeWarranty.daysRemaining <= 90).length,
+            arCustomerCount: allCustomers.filter(c =>
+                c.services.some(s => s.kategori === "AR") ||
+                c.jasaDigunakan.some(j => j.toLowerCase().includes("rayap"))
+            ).length,
+            pcoCustomerCount: allCustomers.filter(c =>
+                c.services.some(s => s.kategori === "PCO") ||
+                c.jasaDigunakan.some(j => !j.toLowerCase().includes("rayap"))
+            ).length,
+            pinnedCustomerCount: allCustomers.filter(c => Boolean(c.latitude && c.longitude)).length,
         };
     }, [customerMap]);
 
@@ -1433,32 +2333,35 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
         <div className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                    <h1 className="text-xl font-extrabold text-[var(--text-primary)]">
-                        Master Pelanggan
+                    <h1 className="text-lg sm:text-xl font-bold text-[var(--text-primary)]">
+                        Data Pelanggan
                     </h1>
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        Kelola daftar pelanggan, titik koordinat lokasi, dan masa berlaku garansi layanan.
+                    </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                     {user?.role !== "MARKETING" && (
                         <button
                             type="button"
                             onClick={() => setShowAddManualModal(true)}
-                            className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold bg-[var(--accent)] text-white rounded-xl hover:bg-[var(--accent-hover)] transition-colors cursor-pointer shadow-xs"
+                            className="h-9 px-3.5 text-xs font-semibold bg-[var(--accent)] text-white rounded-lg hover:bg-[var(--accent-hover)] transition-colors cursor-pointer shadow-2xs"
                         >
-                            <Plus size={14} /> Tambah Pelanggan
+                            Tambah Pelanggan
                         </button>
                     )}
                     <button
                         type="button"
                         onClick={() => {
                             const rows = customers.map((c, idx) => ({
-                                Kode: `CUST-${String(idx + 1).padStart(4, "0")}`,
+                                No_Urut: idx + 1,
                                 Nama_Pelanggan: c.name,
                                 Wilayah: c.wilayah,
                                 Alamat: c.address,
                                 PIC: c.up || "-",
                                 WhatsApp: c.wa || "-",
-                                Total_PH: c.totalQuotations,
-                                Total_Deal: c.totalDeal,
+                                Total_Kunjungan: c.totalDeal,
+                                Layanan: c.jasaDigunakan.join(", ") || "-",
                                 Status_Garansi: c.activeWarranty?.isActive ? `Aktif (${c.activeWarranty.daysRemaining} hari)` : "Tidak Ada",
                                 Koordinat: c.latitude && c.longitude ? `${c.latitude}, ${c.longitude}` : "Belum Ada Pin",
                             }));
@@ -1467,231 +2370,191 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                             XLSX.utils.book_append_sheet(wb, ws, "Data_Pelanggan");
                             XLSX.writeFile(wb, "Daftar_Pelanggan_Guci_Emas.xlsx");
                         }}
-                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors cursor-pointer"
+                        className="h-9 px-3 text-xs font-semibold bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer"
                     >
-                        <Download size={13} /> Unduh Pelanggan ({customers.length})
+                        Unduh Excel ({customers.length})
                     </button>
-                    <button onClick={downloadTemplate} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer">
-                        <Download size={13} /> Template Excel
+                    <button
+                        type="button"
+                        onClick={downloadTemplate}
+                        className="h-9 px-3 text-xs font-semibold bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer"
+                    >
+                        Contoh Format Excel
                     </button>
-                    <label className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[var(--accent)] text-white rounded-xl hover:bg-[var(--accent-hover)] cursor-pointer transition-colors shadow-xs">
-                        <UploadCloud size={13} /> Import Bulk
-                        <input type="file" accept=".xlsx, .xls" className="hidden" onChange={handleFileSelect} />
+                    <label className="inline-flex items-center h-9 px-3 text-xs font-semibold bg-[var(--bg-card)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-lg hover:bg-[var(--bg-tertiary)] cursor-pointer transition-colors">
+                        Impor Excel
+                        <input type="file" accept=".xlsx, .xls, .csv" className="hidden" onChange={handleFileSelect} />
                     </label>
                 </div>
             </div>
 
-            {/* ── In-Page Consolidated Tabs (Master Pelanggan | Garansi Rayap | Analisis Peta | Pengaturan Kontrak) ── */}
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-2.5">
-                {([
-                    { id: "master", label: `Master Pelanggan (${totalCustomers})` },
-                    { id: "garansi", label: `Jadwal Garansi (${activeWarranties})` },
-                    { id: "analisis", label: `Analisis Peta (${missingPinCustomers.length} Tanpa Pin)` },
-                    { id: "pengaturan", label: "Pengaturan Kontrak" },
-                ] as const).map(t => (
+            {/* ── Sub-Tab Navigasi Pelanggan (2 Tab Fokus & Tidak Membingungkan) ── */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-card)] p-1.5 rounded-xl border border-[var(--border-subtle)]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                    {([
+                        { id: "master", label: `Daftar & Lokasi Pelanggan (${totalCustomers})` },
+                        { id: "garansi", label: "Jadwal Kontrol & Garansi" },
+                    ] as const).map(t => (
+                        <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setHubTab(t.id)}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                hubTab === t.id
+                                    ? "bg-[var(--accent)] text-white shadow-2xs"
+                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]"
+                            }`}
+                        >
+                            {t.label}
+                        </button>
+                    ))}
+                </div>
+
+                {hubTab === "garansi" && (
                     <button
-                        key={t.id}
                         type="button"
-                        onClick={() => setHubTab(t.id)}
-                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
-                            hubTab === t.id
-                                ? "bg-[var(--accent)] text-white border-[var(--accent)] shadow-2xs"
-                                : "bg-[var(--bg-card)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-tertiary)]"
+                        onClick={() => setShowReminderSettings(v => !v)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                            showReminderSettings
+                                ? "bg-amber-50 text-amber-800 border-amber-200"
+                                : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                         }`}
                     >
-                        {t.label}
+                        Pengaturan Pengingat ({contractReminderEnabled ? `Aktif: H-${reminderDays2} & H-${reminderDays1}` : "Nonaktif"})
                     </button>
-                ))}
+                )}
             </div>
 
-            {hubTab === "garansi" && <KontrolRayapPage />}
-
-            {hubTab === "analisis" && (
+            {hubTab === "garansi" && (
                 <div className="space-y-4">
-                    {/* Dual Gradient Banners: Pelanggan Aktif vs Tidak Aktif + Detektor Tanpa Pin Point Map (Screenshot 3: beta.jarivis.com/customer/analysis) */}
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <div className="p-5 rounded-2xl bg-gradient-to-r from-[#1e3a8a] to-[#2563eb] text-white shadow-sm space-y-1">
-                            <span className="text-[11px] font-bold uppercase tracking-wider text-blue-200">PELANGGAN AKTIF (DEAL)</span>
-                            <div className="text-3xl font-black font-mono">{withDeal}</div>
-                            <p className="text-xs text-blue-100">Memiliki riwayat kontrak / layanan aktif</p>
-                        </div>
-
-                        <div className="p-5 rounded-2xl bg-gradient-to-r from-[#065f46] to-[#10b981] text-white shadow-sm space-y-1">
-                            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-100">GARANSI RAYAP AKTIF</span>
-                            <div className="text-3xl font-black font-mono">{activeWarranties}</div>
-                            <p className="text-xs text-emerald-100">{expiringWarranties} garansi mendekati jadwal kontrol</p>
-                        </div>
-
-                        <div className="p-5 rounded-2xl bg-[var(--bg-card)] border-2 border-amber-400/80 space-y-2 flex flex-col justify-between">
-                            <div>
-                                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-600 block">
-                                    JUMLAH PELANGGAN TIDAK ADA PIN POINT MAP
-                                </span>
-                                <div className="text-2xl font-black font-mono text-[var(--text-primary)] mt-1">
-                                    {missingPinCustomers.length} Pelanggan
+                    {showReminderSettings && (
+                        <div className="clean-card p-4 sm:p-5 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl space-y-4">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div>
+                                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                                        Pengingat Kontrol dan Garansi
+                                    </h3>
+                                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                                        Tampilkan pengingat otomatis sebelum jadwal kunjungan berkala Pest Control atau masa garansi Anti Rayap berakhir.
+                                    </p>
                                 </div>
-                                <p className="text-xs text-[var(--text-secondary)]">
-                                    Belum memiliki titik koordinat GPS untuk geofence teknisi
-                                </p>
+                                <button
+                                    type="button"
+                                    onClick={() => setContractReminderEnabled(v => !v)}
+                                    className={`self-start sm:self-auto px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer ${
+                                        contractReminderEnabled ? "bg-emerald-600 text-white" : "bg-slate-200 text-slate-700"
+                                    }`}
+                                >
+                                    {contractReminderEnabled ? "Status: Aktif" : "Status: Nonaktif"}
+                                </button>
                             </div>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setOnlyMissingPin(true);
-                                    setHubTab("master");
-                                }}
-                                className="self-start px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold cursor-pointer"
-                            >
-                                Cek Pelanggan &nearr;
-                            </button>
-                        </div>
-                    </div>
 
-                    {/* Grid Pelanggan Teratas & Mendekati Kontrak Berakhir */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="clean-card p-5 space-y-3">
-                            <h3 className="text-sm font-bold text-[var(--text-primary)]">Pelanggan Teratas (Berdasarkan Total Kontrak Deal)</h3>
-                            <div className="space-y-2">
-                                {Array.from(customerMap.values())
-                                    .sort((a, b) => b.totalDeal - a.totalDeal)
-                                    .slice(0, 5)
-                                    .map((c, idx) => (
-                                        <div key={c.id} className="p-3 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] flex items-center justify-between text-xs">
-                                            <div className="flex items-center gap-2.5 min-w-0">
-                                                <span className="w-6 h-6 rounded-full bg-[var(--accent)] text-white font-bold flex items-center justify-center shrink-0">
-                                                    {idx + 1}
-                                                </span>
-                                                <div className="min-w-0">
-                                                    <p className="font-bold text-[var(--text-primary)] truncate">{c.name}</p>
-                                                    <p className="text-[11px] text-[var(--text-muted)] truncate">{c.wilayah}</p>
-                                                </div>
-                                            </div>
-                                            <span className="font-mono font-bold text-emerald-600 shrink-0">{c.totalDeal} Deal</span>
-                                        </div>
-                                    ))}
-                            </div>
-                        </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+                                    <label className="block text-xs font-bold text-[var(--text-primary)]">Pengingat Pertama</label>
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            type="number"
+                                            value={reminderDays2}
+                                            onChange={e => setReminderDays2(Number(e.target.value))}
+                                            className="w-20 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-sm font-mono font-bold"
+                                        />
+                                        <span className="text-xs text-[var(--text-secondary)]">hari sebelum jadwal berakhir</span>
+                                    </div>
+                                </div>
 
-                        <div className="clean-card p-5 space-y-3">
-                            <h3 className="text-sm font-bold text-[var(--text-primary)]">Pelanggan yang Mendekati Garansi / Kontrak Berakhir</h3>
-                            <div className="space-y-2">
-                                {Array.from(customerMap.values())
-                                    .filter(c => c.activeWarranty?.isActive)
-                                    .sort((a, b) => (a.activeWarranty?.daysRemaining ?? 9999) - (b.activeWarranty?.daysRemaining ?? 9999))
-                                    .slice(0, 5)
-                                    .map(c => (
-                                        <div key={c.id} className="p-3 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] flex items-center justify-between text-xs">
-                                            <div className="min-w-0">
-                                                <p className="font-bold text-[var(--text-primary)] truncate">{c.name}</p>
-                                                <p className="text-[11px] text-[var(--text-muted)] truncate">No: {c.activeWarranty?.noSurat}</p>
-                                            </div>
-                                            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 font-mono font-bold shrink-0">
-                                                {c.activeWarranty?.daysRemaining} hari lagi
-                                            </span>
-                                        </div>
-                                    ))}
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {hubTab === "pengaturan" && (
-                <div className="clean-card p-5 sm:p-6 grid grid-cols-1 md:grid-cols-12 gap-6">
-                    <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] pb-4 md:pb-0 md:pr-4 space-y-2">
-                        <div className="p-3 rounded-xl bg-[var(--accent-glow)] border border-[var(--accent)] flex items-center justify-between">
-                            <div>
-                                <p className="text-xs font-extrabold text-[var(--text-primary)]">Manajemen Kontrak</p>
-                                <p className="text-[11px] text-[var(--text-secondary)]">Pengingat masa berlaku kontrak &amp; garansi</p>
-                            </div>
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-600 text-[10px] font-bold">
-                                {contractReminderEnabled ? "Aktif" : "Nonaktif"}
-                            </span>
-                        </div>
-                    </div>
-
-                    <div className="md:col-span-8 space-y-4">
-                        <div className="flex items-center justify-between">
-                            <div>
-                                <h3 className="text-sm font-extrabold text-[var(--text-primary)]">Manajemen Kontrak &amp; Notifikasi Berakhir</h3>
-                                <p className="text-xs text-[var(--text-secondary)]">
-                                    Kirim pengingat otomatis sebelum masa kontrak PCO atau garansi anti-rayap berakhir
-                                </p>
-                            </div>
-                            <button
-                                type="button"
-                                onClick={() => setContractReminderEnabled(v => !v)}
-                                className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer ${
-                                    contractReminderEnabled ? "bg-emerald-600 text-white" : "bg-slate-200 text-slate-700"
-                                }`}
-                            >
-                                {contractReminderEnabled ? "Status: Aktif" : "Status: Nonaktif"}
-                            </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                            <div className="p-3.5 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] space-y-1.5">
-                                <label className="block text-xs font-bold text-[var(--text-primary)]">Pengingat Tahap Pertama (H-30)</label>
-                                <div className="flex items-center gap-2">
-                                    <input
-                                        type="number"
-                                        value={reminderDays2}
-                                        onChange={e => setReminderDays2(Number(e.target.value))}
-                                        className="w-24 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-sm font-mono font-bold"
-                                    />
-                                    <span className="text-xs text-[var(--text-secondary)]">hari sebelum kontrak berakhir</span>
+                                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 space-y-1">
+                                    <label className="block text-xs font-bold text-[var(--text-primary)]">Pengingat Kedua (Mendesak)</label>
+                                    <div className="flex items-center gap-2">
+                                        <input
+                                            type="number"
+                                            value={reminderDays1}
+                                            onChange={e => setReminderDays1(Number(e.target.value))}
+                                            className="w-20 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-sm font-mono font-bold"
+                                        />
+                                        <span className="text-xs text-[var(--text-secondary)]">hari sebelum jadwal berakhir</span>
+                                    </div>
                                 </div>
                             </div>
 
-                            <div className="p-3.5 rounded-xl bg-[var(--bg-tertiary)] border border-[var(--border-subtle)] space-y-1.5">
-                                <label className="block text-xs font-bold text-[var(--text-primary)]">Pengingat Mendesak (H-14)</label>
-                                <div className="flex items-center gap-2">
-                                    <input
-                                        type="number"
-                                        value={reminderDays1}
-                                        onChange={e => setReminderDays1(Number(e.target.value))}
-                                        className="w-24 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-sm font-mono font-bold"
-                                    />
-                                    <span className="text-xs text-[var(--text-secondary)]">hari sebelum kontrak berakhir</span>
-                                </div>
+                            <div className="flex items-center justify-end gap-3">
+                                {reminderSaved && (
+                                    <span className="text-xs font-bold text-emerald-600">Pengaturan pengingat kontrol tersimpan.</span>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setReminderSaved(true);
+                                        setTimeout(() => setReminderSaved(false), 2500);
+                                    }}
+                                    className="px-4 py-1.5 rounded-lg bg-[var(--accent)] text-white text-xs font-bold cursor-pointer"
+                                >
+                                    Simpan Pengaturan
+                                </button>
                             </div>
                         </div>
+                    )}
 
-                        <div className="flex items-center justify-end gap-3 pt-2">
-                            {reminderSaved && (
-                                <span className="text-xs font-bold text-emerald-600">Pengaturan pengingat kontrak tersimpan.</span>
-                            )}
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setReminderSaved(true);
-                                    setTimeout(() => setReminderSaved(false), 2500);
-                                }}
-                                className="px-5 py-2 rounded-xl bg-[var(--accent)] text-white text-xs font-bold cursor-pointer"
-                            >
-                                Simpan Pengaturan Kontrak
-                            </button>
-                        </div>
-                    </div>
+                    <KontrolRayapPage />
                 </div>
             )}
 
             {hubTab === "master" && (
             <>
 
-            <div className="grid grid-cols-3 gap-3">
-                <div className="bg-white border border-slate-200 rounded-xl p-3">
-                    <p className="text-2xl font-bold text-slate-800">{totalCustomers}</p>
-                    <p className="text-xs text-slate-500 mt-0.5">Total Klien</p>
+            {/* ── 3 Kartu Ringkasan dengan Aksen Warna Semantik yang Nyaman di Mata ── */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="clean-card bg-[var(--bg-card)] border border-[var(--border-subtle)] border-l-4 border-l-sky-500 rounded-xl p-4">
+                    <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                            Total Pelanggan &amp; Lokasi
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200/70 text-[10px] font-semibold">
+                            {pinnedCustomerCount}/{totalCustomers} Pin GPS
+                        </span>
+                    </div>
+                    <p className="text-2xl font-bold font-mono text-[var(--text-primary)] mt-1">{totalCustomers}</p>
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        {missingPinCustomers.length === 0
+                            ? "Seluruh lokasi kerja sudah memiliki koordinat GPS"
+                            : `${missingPinCustomers.length} pelanggan belum memiliki titik GPS`}
+                    </p>
                 </div>
-                <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-3">
-                    <p className="text-2xl font-bold text-emerald-700">{withDeal}</p>
-                    <p className="text-xs text-slate-500 mt-0.5">Pernah Deal</p>
+
+                <div className="clean-card bg-[var(--bg-card)] border border-[var(--border-subtle)] border-l-4 border-l-amber-500 rounded-xl p-4">
+                    <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                            Cakupan Layanan
+                        </span>
+                        <div className="flex items-center gap-1">
+                            <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[10px] font-semibold">
+                                {arCustomerCount} Anti Rayap
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200/80 text-[10px] font-semibold">
+                                {pcoCustomerCount} Pest Control
+                            </span>
+                        </div>
+                    </div>
+                    <p className="text-2xl font-bold font-mono text-[var(--text-primary)] mt-1">
+                        {arCustomerCount + pcoCustomerCount}
+                    </p>
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        Riwayat pengerjaan Anti Rayap &amp; Pest Control
+                    </p>
                 </div>
-                <div className={`border rounded-xl p-3 ${expiringWarranties > 0 ? "bg-amber-50 border-amber-100" : "bg-purple-50 border-purple-100"}`}>
-                    <p className={`text-2xl font-bold ${expiringWarranties > 0 ? "text-amber-700" : "text-purple-700"}`}>{activeWarranties}</p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                        Garansi Aktif{expiringWarranties > 0 ? ` · ${expiringWarranties} segera habis` : ""}
+
+                <div className="clean-card bg-[var(--bg-card)] border border-[var(--border-subtle)] border-l-4 border-l-emerald-500 rounded-xl p-4">
+                    <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                            Garansi &amp; Kontrol Aktif
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/70 text-[10px] font-semibold">
+                            Terpantau
+                        </span>
+                    </div>
+                    <p className="text-2xl font-bold font-mono text-[var(--text-primary)] mt-1">{activeWarranties}</p>
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                        {expiringWarranties > 0 ? `${expiringWarranties} mendekati jadwal kontrol` : "Masa garansi berjalan normal"}
                     </p>
                 </div>
             </div>
@@ -1709,11 +2572,11 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
             )}
 
             {/* ── Search bar — full width ── */}
-            <div className="flex items-center gap-2 w-full bg-white border border-slate-200 rounded-xl px-3 py-2.5 focus-within:ring-2 focus-within:ring-blue-100 focus-within:border-blue-300 transition-all">
+            <div className="flex items-center gap-2 w-full bg-white border border-slate-200 rounded-xl px-3 py-2.5 focus-within:ring-2 focus-within:ring-emerald-100 focus-within:border-emerald-400 transition-all">
                 <Search size={16} className="text-slate-400 shrink-0" />
                 <input
                     className="flex-1 text-sm bg-transparent outline-none text-slate-800 placeholder:text-slate-400"
-                    placeholder="Cari nama klien, alamat, wilayah, atau jenis jasa..."
+                    placeholder="Cari nama pelanggan, alamat lokasi, wilayah, atau layanan..."
                     value={searchQ}
                     onChange={e => { setSearchQ(e.target.value); setPage(1); }}
                     autoComplete="off"
@@ -1725,36 +2588,74 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                 )}
             </div>
 
-            {/* ── Filter chips row ── */}
+            {/* ── Filter chips row dengan Aksen Layanan (Warm Amber untuk Anti Rayap, Calm Sky untuk Pest Control) ── */}
             <div className="flex items-center gap-2 flex-wrap">
                 <button
-                    onClick={() => { setFilterWarranty(v => !v); setPage(1); }}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
-                        filterWarranty
-                            ? "bg-purple-600 text-white border-purple-600"
+                    type="button"
+                    onClick={() => { setServiceFilter("ALL"); setPage(1); }}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        serviceFilter === "ALL"
+                            ? "bg-[var(--accent)] text-white border-[var(--accent)]"
                             : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                    }`}>
-                    <Shield size={12} />
-                    Bergaransi
+                    }`}
+                >
+                    Semua Layanan ({totalCustomers})
                 </button>
 
                 <button
-                    onClick={() => { setOnlyMissingPin(v => !v); setPage(1); }}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
-                        onlyMissingPin
+                    type="button"
+                    onClick={() => { setServiceFilter(v => v === "AR" ? "ALL" : "AR"); setPage(1); }}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        serviceFilter === "AR"
                             ? "bg-amber-600 text-white border-amber-600"
+                            : "bg-amber-50/70 text-amber-800 border-amber-200 hover:bg-amber-100/70"
+                    }`}
+                >
+                    Anti Rayap ({arCustomerCount})
+                </button>
+
+                <button
+                    type="button"
+                    onClick={() => { setServiceFilter(v => v === "PCO" ? "ALL" : "PCO"); setPage(1); }}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        serviceFilter === "PCO"
+                            ? "bg-sky-600 text-white border-sky-600"
+                            : "bg-sky-50/70 text-sky-800 border-sky-200 hover:bg-sky-100/70"
+                    }`}
+                >
+                    Pest Control ({pcoCustomerCount})
+                </button>
+
+                <span className="h-4 w-px bg-slate-200 mx-0.5 hidden sm:inline-block" />
+
+                <button
+                    onClick={() => { setFilterWarranty(v => !v); setPage(1); }}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                        filterWarranty
+                            ? "bg-emerald-600 text-white border-emerald-600"
                             : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                     }`}>
-                    <MapPin size={12} />
-                    Tanpa Pin Peta ({missingPinCustomers.length})
+                    Bergaransi ({activeWarranties})
                 </button>
+
+                {missingPinCustomers.length > 0 && (
+                    <button
+                        onClick={() => { setOnlyMissingPin(v => !v); setPage(1); }}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                            onlyMissingPin
+                                ? "bg-amber-600 text-white border-amber-600"
+                                : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                        }`}>
+                        Belum Ada Pin GPS ({missingPinCustomers.length})
+                    </button>
+                )}
 
                 <select
                     value={sortBy}
                     onChange={e => { setSortBy(e.target.value as typeof sortBy); setPage(1); }}
-                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-100">
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-600 focus:outline-none focus:ring-2 focus:ring-emerald-100">
                     <option value="date">Terbaru</option>
-                    <option value="deal">Terbanyak Deal</option>
+                    <option value="deal">Terbanyak Kunjungan</option>
                     <option value="name">Nama A-Z</option>
                     <option value="area">Per Wilayah</option>
                 </select>
@@ -1762,20 +2663,19 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                 <button
                     onClick={load}
                     disabled={loading}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 bg-white text-slate-500 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors">
-                    <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
-                    Refresh
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-200 bg-white text-slate-600 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer">
+                    {loading ? "Memuat..." : "Muat Ulang"}
                 </button>
 
-                {(searchQ || filterWarranty) && (
+                {(searchQ || serviceFilter !== "ALL" || filterWarranty || onlyMissingPin) && (
                     <button
-                        onClick={() => { setSearchQ(""); setFilterWarranty(false); setPage(1); }}
-                        className="flex items-center gap-1 px-2.5 py-1.5 text-xs text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg border border-slate-200 transition-colors">
-                        <X size={11} /> Reset
+                        onClick={() => { setSearchQ(""); setServiceFilter("ALL"); setFilterWarranty(false); setOnlyMissingPin(false); setPage(1); }}
+                        className="px-2.5 py-1.5 text-xs text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg border border-slate-200 transition-colors cursor-pointer">
+                        Atur Ulang Filter
                     </button>
                 )}
 
-                {/* View Mode Toggle: Card View vs Table View (Screenshot 1: beta.jarivis.com/customer) */}
+                {/* View Mode Toggle: Card View vs Table View */}
                 <div className="ml-auto flex items-center gap-1.5">
                     <button
                         type="button"
@@ -1797,26 +2697,27 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                                 : "bg-white text-slate-600 border-slate-200"
                         }`}
                     >
-                        Tabel Master
+                        Tampilan Tabel
                     </button>
                     <span className="text-xs text-slate-400 font-medium ml-1">
-                        {loading ? "..." : `${customers.length} klien`}
+                        {loading ? "..." : `${customers.length} pelanggan`}
                     </span>
                 </div>
             </div>
 
             {loading ? (
                 <div className="flex items-center justify-center py-16 text-slate-400">
-                    <Loader2 size={24} className="animate-spin mr-2" /> Memuat data...
+                    <Loader2 size={24} className="animate-spin mr-2" /> Memuat data pelanggan...
                 </div>
             ) : customers.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-16 text-slate-400 text-center">
-                    <Users size={36} className="mb-3 opacity-20" />
                     <p className="font-medium text-slate-500">
-                        {debouncedSearch || filterWarranty ? "Klien tidak ditemukan" : "Belum ada data klien"}
+                        {debouncedSearch || filterWarranty ? "Pelanggan tidak ditemukan" : "Belum ada data pelanggan"}
                     </p>
                     <p className="text-sm mt-1">
-                        {debouncedSearch || filterWarranty ? "Coba ubah filter." : "Data muncul otomatis dari quotation."}
+                        {debouncedSearch || filterWarranty
+                            ? "Coba ubah kata kunci pencarian atau filter."
+                            : "Tambahkan pelanggan baru atau impor dari Excel untuk lokasi pelaporan kerja."}
                     </p>
                 </div>
             ) : (
@@ -1826,34 +2727,23 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                             <table className="w-full text-left text-xs border-collapse min-w-[860px]">
                                 <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border-subtle)] text-[10.5px] font-bold uppercase text-[var(--text-muted)]">
                                     <tr>
-                                        <th className="py-3 px-3.5">Kode</th>
+                                        <th className="py-3 px-3.5">No. urut</th>
                                         <th className="py-3 px-3.5">Nama Pelanggan</th>
                                         <th className="py-3 px-3.5">Wilayah</th>
                                         <th className="py-3 px-3.5">PIC &amp; WhatsApp</th>
-                                        <th className="py-3 px-3.5 text-center">Deal / PH</th>
-                                        <th className="py-3 px-3.5">Garansi Rayap</th>
+                                        <th className="py-3 px-3.5 text-center">Total Kunjungan</th>
+                                        <th className="py-3 px-3.5">Garansi Layanan</th>
                                         <th className="py-3 px-3.5">Pin Peta</th>
                                         <th className="py-3 px-3.5 text-right">Aksi</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-[var(--border-subtle)]">
                                     {pagedCustomers.map((c, idx) => {
-                                        const code = `CUST-${String((page - 1) * CUSTOMER_PAGE_SIZE + idx + 1).padStart(4, "0")}`;
+                                        const rowNumber = (page - 1) * pageSize + idx + 1;
                                         return (
                                             <tr key={c.id} className="hover:bg-[var(--bg-tertiary)]/50">
                                                 <td className="py-3 px-3.5 whitespace-nowrap">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            navigator.clipboard?.writeText(code);
-                                                            setCopiedCodeId(c.id);
-                                                            setTimeout(() => setCopiedCodeId(null), 1500);
-                                                        }}
-                                                        className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-800 font-mono font-bold text-[11px] cursor-pointer"
-                                                        title="Klik untuk salin kode pelanggan"
-                                                    >
-                                                        {copiedCodeId === c.id ? "✓ Tersalin" : code}
-                                                    </button>
+                                                    {rowNumber}
                                                 </td>
                                                 <td className="py-3 px-3.5">
                                                     <p className="font-bold text-[var(--text-primary)]">{c.name}</p>
@@ -1865,7 +2755,7 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                                                     <p className="font-mono text-[11px] text-[var(--text-muted)]">{c.wa || "-"}</p>
                                                 </td>
                                                 <td className="py-3 px-3.5 text-center font-mono font-bold text-emerald-700">
-                                                    {c.totalDeal}/{c.totalQuotations}
+                                                    {c.totalDeal} Kunjungan selesai
                                                 </td>
                                                 <td className="py-3 px-3.5">
                                                     {c.activeWarranty?.isActive ? (
@@ -1888,13 +2778,22 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                                                     )}
                                                 </td>
                                                 <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setEditCustomerTarget(c)}
-                                                        className="px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white font-bold text-[11px] cursor-pointer"
-                                                    >
-                                                        Atur Profil &amp; Pin
-                                                    </button>
+                                                    <div className="inline-flex items-center gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => openSchedule(c)}
+                                                            className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] cursor-pointer"
+                                                        >
+                                                            Jadwalkan
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setEditCustomerTarget(c)}
+                                                            className="px-2.5 py-1 rounded-lg bg-[var(--accent)] text-white font-bold text-[11px] cursor-pointer"
+                                                        >
+                                                            Atur Lokasi
+                                                        </button>
+                                                    </div>
                                                 </td>
                                             </tr>
                                         );
@@ -1903,19 +2802,103 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                             </table>
                         </div>
                     ) : (
-                        pagedCustomers.map(c => (
-                            <CustomerCard key={c.id} customer={c}
+                        pagedCustomers.map((c, idx) => (
+                            <CustomerCard
+                                key={c.id}
+                                customer={c}
+                                indexNumber={(page - 1) * pageSize + idx + 1}
                                 expanded={expandedId === c.id}
                                 onToggle={() => setExpandedId(prev => prev === c.id ? null : c.id)}
                                 onAddChecklist={() => setChecklistTarget(c)}
-                                onEditProfile={() => setEditCustomerTarget(c)} />
+                                onEditProfile={() => setEditCustomerTarget(c)}
+                                onScheduleTechnician={() => openSchedule(c)}
+                            />
                         ))
                     )}
-                    <p className="text-xs text-slate-400 text-center pt-1">
-                        {customers.length} hasil filter dari {totalCustomers} klien
-                    </p>
-                    <Pagination page={page} pageSize={CUSTOMER_PAGE_SIZE} totalItems={customers.length}
-                        onPageChange={setPage} itemLabel="klien" />
+
+                    {/* ── Bar Pagination Lengkap & Nyaman ── */}
+                    <div className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+                        <div className="flex items-center gap-3 flex-wrap text-xs text-[var(--text-secondary)]">
+                            <span>
+                                Menampilkan{" "}
+                                <strong className="font-mono text-[var(--text-primary)]">
+                                    {customers.length === 0 ? 0 : (page - 1) * pageSize + 1}–{Math.min(page * pageSize, customers.length)}
+                                </strong>{" "}
+                                dari <strong className="font-mono text-[var(--text-primary)]">{customers.length}</strong> pelanggan
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                                <span className="text-[var(--text-muted)]">· Tampilkan:</span>
+                                <select
+                                    value={pageSize}
+                                    onChange={e => {
+                                        setPageSize(Number(e.target.value));
+                                        setPage(1);
+                                    }}
+                                    className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-tertiary)] text-xs font-semibold text-[var(--text-primary)] focus:outline-none cursor-pointer"
+                                >
+                                    <option value={10}>10 / halaman</option>
+                                    <option value={20}>20 / halaman</option>
+                                    <option value={50}>50 / halaman</option>
+                                    <option value={100}>100 / halaman</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div className="flex items-center justify-center sm:justify-end gap-1.5">
+                            <button
+                                type="button"
+                                onClick={() => setPage(p => Math.max(1, p - 1))}
+                                disabled={page <= 1}
+                                className="h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-white hover:bg-[var(--bg-tertiary)] text-xs font-semibold text-[var(--text-secondary)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer transition-colors"
+                            >
+                                Sebelumnya
+                            </button>
+
+                            <div className="flex items-center gap-1">
+                                {(() => {
+                                    const pages: (number | "...")[] = [];
+                                    if (customerTotalPages <= 7) {
+                                        for (let i = 1; i <= customerTotalPages; i++) pages.push(i);
+                                    } else {
+                                        pages.push(1);
+                                        if (page > 3) pages.push("...");
+                                        const start = Math.max(2, page - 1);
+                                        const end = Math.min(customerTotalPages - 1, page + 1);
+                                        for (let i = start; i <= end; i++) pages.push(i);
+                                        if (page < customerTotalPages - 2) pages.push("...");
+                                        pages.push(customerTotalPages);
+                                    }
+                                    return pages.map((pItem, idx) =>
+                                        pItem === "..." ? (
+                                            <span key={`el-${idx}`} className="px-1.5 text-xs text-slate-400">…</span>
+                                        ) : (
+                                            <button
+                                                key={pItem}
+                                                type="button"
+                                                onClick={() => setPage(pItem)}
+                                                className={`min-w-8 h-8 px-2 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer ${
+                                                    pItem === page
+                                                        ? "bg-[var(--accent)] text-white shadow-2xs"
+                                                        : "bg-white border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]"
+                                                }`}
+                                            >
+                                                {pItem}
+                                            </button>
+                                        )
+                                    );
+                                })()}
+                            </div>
+
+                            <button
+                                type="button"
+                                onClick={() => setPage(p => Math.min(customerTotalPages, p + 1))}
+                                disabled={page >= customerTotalPages}
+                                className="h-8 px-3 rounded-lg border border-[var(--border-subtle)] bg-white hover:bg-[var(--bg-tertiary)] text-xs font-semibold text-[var(--text-secondary)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer transition-colors"
+                            >
+                                Berikutnya
+                            </button>
+                        </div>
+                    </div>
                 </div>
             )}
 
@@ -1954,6 +2937,19 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                 />
             )}
 
+            {scheduleTarget && user?.uid === scheduleTarget.actorId && user?.companyId === scheduleTarget.companyId && (
+                <ScheduleToTechnicianModal
+                    customer={scheduleTarget.customer}
+                    customerCompanyId={scheduleTarget.companyId}
+                    customerActorId={scheduleTarget.actorId}
+                    onClose={() => setScheduleTarget(null)}
+                    onScheduled={() => {
+                        load();
+                        onTaskScheduled?.();
+                    }}
+                />
+            )}
+
             {importPreviewRows && (
                 <BulkImportPreviewModal
                     rows={importPreviewRows}
@@ -1961,6 +2957,7 @@ export function CustomersPage({ initialSubTab = "master" }: { initialSubTab?: Cu
                     onConfirm={handleConfirmImport}
                     onClose={() => setImportPreviewRows(null)}
                     importing={isImporting}
+                    progress={importProgress}
                 />
             )}
         </div>

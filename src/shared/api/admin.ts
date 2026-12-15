@@ -1,9 +1,16 @@
-import { resetAccountPasswordToDefault } from './auth';
-import { supabase, createIsolatedSupabaseClient } from '@/shared/lib/supabase';
+import { reportExportRows, reportRowsToCsv } from '@/shared/utils/reportExportRows';
+import { matchesRecapVisit, isRecapMonth } from '@/shared/lib/recapIntegrity';
+import type { ReportCategoryMode } from '@/shared/lib/permenkesRecapEngine';
+import { reportFailure } from '@/shared/utils/fieldworkDiagnostics';
+import { sendPasswordResetEmail } from './auth';
+import { TRACKING_TECHNICIAN_ROLE } from './trackingEvidence';
+import { FIELDWORK_ACCOUNT_ROLES, scopeFieldworkAccounts, canManageFieldworkAccount } from './fieldworkAccountScope';
+import { supabase } from '@/shared/lib/supabase';
 import { useAuthStore } from '@/app/store/authStore';
 import { mapDbProject, syncCompanyProjectsAndReports } from './projects';
 import { fetchWorkReport } from './workReports';
-import { ApiError } from './client';
+import { api, ApiError } from './client';
+import { fetchReportPageRows, isReviewableStatus, reportCheckInTimeMatches, reportDateBounds, reportStatusesForFilter } from './adminReportFilters';
 import {
   aggregateOperationalSummaryFromRows,
   DEFAULT_SUMMARY_WINDOW_DAYS,
@@ -77,51 +84,71 @@ export async function fetchAdminReports(filters: Partial<ReportFilters>): Promis
   page: number;
   totalPages: number;
 }> {
-  await syncCompanyProjectsAndReports();
   const companyId = getTargetCompanyId();
+  const userId = useAuthStore.getState().user?.uid;
+  if (!companyId || !userId) throw new ApiError(403, 'Perusahaan aktif belum tersedia.');
+  await syncCompanyProjectsAndReports();
+  if (getTargetCompanyId() !== companyId || useAuthStore.getState().user?.uid !== userId)
+    throw new ApiError(403, 'Perusahaan aktif atau sesi telah berubah.');
   const page = Math.max(1, filters.page ?? 1);
   const limit = Math.max(1, filters.limit ?? 20);
 
-  let q = supabase
-    .from('work_reports')
-    .select(
-      `
-      id,
-      status,
-      check_in_at,
-      check_out_at,
-      duration_seconds,
-      risk_score,
-      risk_level,
-      check_in_valid,
-      check_out_valid,
-      check_in_distance,
-      check_out_distance,
-      created_at,
-      executor_id,
-      project_id,
-      projects(id, project_name, client_name, address, service_type, focus_target, target_focus),
-      users!work_reports_executor_id_fkey(id, name),
-      treatment_records(application_method, chemical_name, dosage)
-    `
-    )
-    .order('created_at', { ascending: false });
+  const makeQuery = () => {
+    let q = supabase
+      .from('work_reports')
+      .select(
+        `
+        id,
+        status,
+        check_in_at,
+        check_out_at,
+        duration_seconds,
+        risk_score,
+        risk_level,
+        check_in_valid,
+        check_out_valid,
+        check_in_distance,
+        check_out_distance,
+        created_at,
+        executor_id,
+        project_id,
+        projects(id, project_name, client_name, address, service_type, focus_target, target_focus),
+        users!work_reports_executor_id_fkey(id, name),
+        treatment_records(application_method, chemical_name, dosage)
+      `, { count: 'exact' }
+      )
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false });
 
-  if (companyId) q = q.eq('company_id', companyId);
-  if (filters.executorId && filters.executorId !== 'ALL') q = q.eq('executor_id', filters.executorId);
-  if (filters.projectId && filters.projectId !== 'ALL') q = q.eq('project_id', filters.projectId);
-  if (filters.riskLevel && filters.riskLevel !== 'ALL') q = q.eq('risk_level', filters.riskLevel);
-  if (filters.status && filters.status !== 'ALL') q = q.eq('status', filters.status);
-  if (filters.startDate) q = q.gte('created_at', `${filters.startDate}T00:00:00Z`);
-  if (filters.endDate) q = q.lte('created_at', `${filters.endDate}T23:59:59Z`);
+    q = q.eq('company_id', companyId);
+    if (filters.executorId && filters.executorId !== 'ALL') q = q.eq('executor_id', filters.executorId);
+    if (filters.projectId && filters.projectId !== 'ALL') q = q.eq('project_id', filters.projectId);
+    if (filters.riskLevel && filters.riskLevel !== 'ALL') q = q.eq('risk_level', filters.riskLevel);
+    const statuses = reportStatusesForFilter(filters.status);
+    if (statuses) q = q.in('status', statuses);
+    const dates = reportDateBounds(filters.startDate, filters.endDate);
+    if (dates.from) q = q.gte('created_at', dates.from);
+    if (dates.before) q = q.lt('created_at', dates.before);
 
-  const { data, error } = await q;
-  if (error) {
-    throw toHumanReadableApiError(
-      error,
-      'Daftar laporan lapangan belum dapat dimuat. Periksa koneksi Anda lalu coba lagi.'
-    );
-  }
+    return q;
+  };
+
+  // Paginate on the server for status drill-downs. If a local-search/service
+  // filter is active, fetch every matching database page before filtering.
+  const localFiltering = Boolean(filters.search?.trim() || filters.timeStart || filters.timeEnd ||
+    (filters.serviceType && filters.serviceType !== 'ALL'));
+  const { rows: data, totalCount: exactCount } = await fetchReportPageRows(async (from, to) => {
+    const { data: rows, error, count } = await makeQuery().range(from, to);
+    if (error) {
+      const friendly = toHumanReadableApiError(error, 'Daftar laporan lapangan belum dapat dimuat. Periksa koneksi Anda lalu coba lagi.');
+      const failure = reportFailure('REPORT_LIST_QUERY', error, friendly.message);
+      throw new ApiError(friendly.status, failure.message);
+    }
+    if (count == null) throw new ApiError(500, 'Jumlah laporan belum dapat dipastikan.');
+    if (getTargetCompanyId() !== companyId || useAuthStore.getState().user?.uid !== userId)
+      throw new ApiError(403, 'Perusahaan aktif atau sesi telah berubah.');
+    return { rows: rows ?? [], totalCount: count };
+  }, { page, limit, localFiltering });
 
   let items: WorkReportListItem[] = (data || []).map((row: any) => {
     const p = row.projects || {};
@@ -177,9 +204,13 @@ export async function fetchAdminReports(filters: Partial<ReportFilters>): Promis
     );
   }
 
-  const totalCount = items.length;
+  if (filters.timeStart || filters.timeEnd) {
+    items = items.filter(item => reportCheckInTimeMatches(item.checkInAt, filters.timeStart, filters.timeEnd));
+  }
+
+  const totalCount = localFiltering ? items.length : exactCount;
   const totalPages = Math.max(1, Math.ceil(totalCount / limit));
-  const paged = items.slice((page - 1) * limit, page * limit);
+  const paged = localFiltering ? items.slice((page - 1) * limit, page * limit) : items;
 
   return {
     reports: paged,
@@ -190,8 +221,26 @@ export async function fetchAdminReports(filters: Partial<ReportFilters>): Promis
   };
 }
 
+async function requireAdminReportScope(id: string): Promise<{ status: string; isCurrent: () => boolean }> {
+  const companyId = getTargetCompanyId();
+  const user = useAuthStore.getState().user;
+  if (!companyId || !user || !['ADMIN', 'SUPERADMIN', 'MASTER_SUPER_ADMIN'].includes(user.role)) {
+    throw new ApiError(403, 'Akses laporan admin tidak tersedia.');
+  }
+  const isCurrent = () => getTargetCompanyId() === companyId &&
+    useAuthStore.getState().user?.uid === user.uid;
+  const { data, error } = await supabase.from('work_reports').select('id,status')
+    .eq('company_id', companyId).eq('id', id).maybeSingle();
+  if (error) throw toHumanReadableApiError(error, 'Detail laporan belum dapat dimuat.');
+  if (!data || !isCurrent()) throw new ApiError(403, 'Laporan tidak tersedia di perusahaan aktif.');
+  return { status: data.status, isCurrent };
+}
+
 export async function fetchAdminReportDetail(id: string): Promise<WorkReport> {
-  return fetchWorkReport(id);
+  const scope = await requireAdminReportScope(id);
+  const report = await fetchWorkReport(id);
+  if (!scope.isCurrent() || report.id !== id) throw new ApiError(403, 'Identitas laporan atau sesi telah berubah.');
+  return report;
 }
 
 /**
@@ -241,11 +290,13 @@ export async function fetchAdminSummary(windowDays = DEFAULT_SUMMARY_WINDOW_DAYS
 
 export async function fetchExecutors(): Promise<ExecutorStats[]> {
   const companyId = getTargetCompanyId();
-  let uq = supabase
+  if (!companyId) throw new ApiError(403, 'Perusahaan aktif belum tersedia.');
+  const uq = supabase
     .from('users')
-    .select('id, name, email, nip, phone, is_active, role')
+    .select('id, name, email, nip, phone, is_active, role, company_id')
+    .eq('company_id', companyId)
+    .eq('role', TRACKING_TECHNICIAN_ROLE)
     .order('name', { ascending: true });
-  if (companyId) uq = uq.eq('company_id', companyId);
 
   const [{ data: usersData }, { data: reportsData }] = await Promise.all([
     uq,
@@ -255,9 +306,7 @@ export async function fetchExecutors(): Promise<ExecutorStats[]> {
   ]);
 
   const techs = (usersData || []).filter(
-    (u: any) =>
-      (u.role === 'TEKNISI_LAPANGAN' || u.role === 'ADMIN') &&
-      String(u.email || '').toLowerCase() !== 'lieziragroup@gmail.com'
+    (u: any) => u.role === TRACKING_TECHNICIAN_ROLE && u.company_id === companyId
   );
   const reps = reportsData || [];
 
@@ -382,31 +431,60 @@ export async function resetRiskConfig(): Promise<RiskConfig> {
 }
 
 export async function reviewReport(id: string, notes: string): Promise<WorkReport> {
+  const scope = await requireAdminReportScope(id);
+  if (!isReviewableStatus(scope.status) || !notes.trim())
+    throw new ApiError(400, 'Hanya laporan selesai atau perlu ditinjau yang dapat diverifikasi dengan catatan.');
+  if (!scope.isCurrent()) throw new ApiError(403, 'Perusahaan aktif atau sesi telah berubah.');
   const { error } = await supabase.rpc('process_status_approval', {
     p_report_id: id,
     p_status: 'REVIEWED',
     p_notes: notes,
   });
-  if (error) throw new Error(error.message);
-  return fetchWorkReport(id);
+  if (error) throw toHumanReadableApiError(error, 'Verifikasi laporan gagal disimpan.');
+  if (!scope.isCurrent()) throw new ApiError(403, 'Sesi telah berubah. Muat ulang laporan untuk melihat hasil verifikasi.');
+  return fetchAdminReportDetail(id);
+}
+
+/** All filtered rows, preserving the same scoped query and detecting changing/partial results. */
+export async function fetchAllAdminReports(filters: Partial<ReportFilters>): Promise<WorkReportListItem[]> {
+  const companyId = getTargetCompanyId(), uid = useAuthStore.getState().user?.uid;
+  const current = () => companyId && uid && getTargetCompanyId() === companyId && useAuthStore.getState().user?.uid === uid;
+  if (!current()) throw new ApiError(403, 'Sesi tidak tersedia.');
+  const result: WorkReportListItem[] = [];
+  const ids = new Set<string>();
+  let expected: number | undefined;
+  for (let page = 1; ; page++) {
+    if (!current()) throw new ApiError(403, 'Sesi berubah. Ulangi ekspor.');
+    const data = await fetchAdminReports({ ...filters, page, limit: 1000 });
+    if (!current()) throw new ApiError(403, 'Sesi berubah. Ulangi ekspor.');
+    expected ??= data.totalCount;
+    if (expected !== data.totalCount || data.reports.some(r => ids.has(r.id))) throw new Error('Daftar berubah saat dimuat. Muat ulang lalu coba lagi.');
+    for (const r of data.reports) { ids.add(r.id); result.push(r); }
+    if (result.length === expected) return result;
+    if (!data.reports.length || result.length > expected) throw new Error('Daftar laporan belum lengkap. Muat ulang lalu coba lagi.');
+  }
+}
+
+export async function fetchRecapVisits(customer: string, month: string, mode: ReportCategoryMode): Promise<WorkReport[]> {
+  if (!customer.trim() || !isRecapMonth(month)) throw new Error('Pilih klien dan periode yang benar.');
+  const company = getTargetCompanyId(), uid = useAuthStore.getState().user?.uid;
+  const current = () => company && uid && getTargetCompanyId() === company && useAuthStore.getState().user?.uid === uid;
+  if (!current()) throw new ApiError(403, 'Sesi tidak tersedia.');
+  const list = (await fetchAllAdminReports({ status: 'FINISHED', search: customer })).filter(r => matchesRecapVisit(r, customer, month, mode));
+  const results: WorkReport[] = [];
+  for (const r of list) {
+    if (!current()) throw new ApiError(403, 'Sesi berubah.');
+    const detail = await fetchAdminReportDetail(r.id);
+    if (!current() || detail.id !== r.id || !matchesRecapVisit(detail, customer, month, mode)) throw new Error('Data kunjungan berubah; ulangi penarikan data.');
+    results.push(detail);
+  }
+  return results;
 }
 
 export async function downloadReportsCsv(filters: Partial<ReportFilters>): Promise<void> {
-  const { reports } = await fetchAdminReports({ ...filters, page: 1, limit: 1000 });
-  const header = ['ID', 'Proyek', 'Klien', 'Teknisi', 'Layanan', 'Status', 'Skor Risiko', 'Level Risiko', 'Tanggal'];
-  const rows = reports.map(r => [
-    r.id,
-    `"${(r.project.name || '').replace(/"/g, '""')}"`,
-    `"${(r.project.clientName || '').replace(/"/g, '""')}"`,
-    `"${(r.executor.name || '').replace(/"/g, '""')}"`,
-    r.project.serviceType,
-    r.status,
-    String(r.riskScore),
-    r.riskLevel,
-    r.createdAt,
-  ]);
-  const csv = [header.join(','), ...rows.map(r => r.join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const reports = await fetchAllAdminReports(filters);
+  const csv = reportRowsToCsv(reportExportRows(reports));
+  const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -414,11 +492,12 @@ export async function downloadReportsCsv(filters: Partial<ReportFilters>): Promi
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 export interface AdminUser {
   id: string;
+  company_id?: string | null;
   name: string;
   email: string;
   nip: string | null;
@@ -430,22 +509,31 @@ export interface AdminUser {
 
 export async function fetchUsers(): Promise<AdminUser[]> {
   const companyId = getTargetCompanyId();
-  let q = supabase
+  if (!companyId) throw new ApiError(403, 'Perusahaan aktif belum tersedia.');
+  const { data, error } = await supabase
     .from('users')
-    .select('id, name, email, nip, phone, role, is_active, created_at')
-    .neq('role', 'MASTER_SUPER_ADMIN')
-    .neq('role', 'SUPERADMIN')
+    .select('id, company_id, name, email, nip, phone, role, is_active, created_at')
+    .eq('company_id', companyId)
+    .in('role', [...FIELDWORK_ACCOUNT_ROLES])
     .order('created_at', { ascending: false });
-  if (companyId) q = q.eq('company_id', companyId);
+  if (error || !data) throw toHumanReadableApiError(error, 'Daftar akun belum dapat dimuat.');
+  return scopeFieldworkAccounts(data as AdminUser[], companyId);
+}
 
-  const { data, error } = await q;
-  if (error || !data) return [];
-  return (data as AdminUser[]).filter(
-    u =>
-      (u.role as string) !== 'MASTER_SUPER_ADMIN' &&
-      (u.role as string) !== 'SUPERADMIN' &&
-      u.email.toLowerCase() !== 'lieziragroup@gmail.com'
-  );
+// Verify target from the same company before invoking a legacy shared RPC.
+// The RPC itself remains subject to the coordinated shared-database audit.
+async function verifyFieldworkAccountTarget(id: string): Promise<AdminUser> {
+  const actor = useAuthStore.getState().user;
+  if (!actor?.companyId || !actor.isActive || actor.role !== 'ADMIN')
+    throw new ApiError(403, 'Hanya Admin Fieldwork aktif yang dapat mengelola teknisi.');
+  const { data, error } = await supabase.from('users')
+    .select('id, company_id, name, email, nip, phone, role, is_active, created_at')
+    .eq('id', id).eq('company_id', actor.companyId).maybeSingle();
+  const target = data as AdminUser | null;
+  if (error || !target || !canManageFieldworkAccount(useAuthStore.getState().user, target) ||
+      useAuthStore.getState().user?.uid !== actor.uid)
+    throw new ApiError(403, 'Akun tidak dapat dikelola dari Fieldwork.');
+  return target;
 }
 
 export interface NewUserInput {
@@ -458,58 +546,26 @@ export interface NewUserInput {
 }
 
 export async function createUser(input: NewUserInput): Promise<AdminUser> {
-  const companyId = getTargetCompanyId();
-  if (!companyId) throw new Error('Perusahaan belum dipilih.');
-
-  const isolated = createIsolatedSupabaseClient();
-  const { data: signUpData, error: signUpErr } = await isolated.auth.signUp({
-    email: input.email.trim().toLowerCase(),
-    password: input.password,
-    options: {
-      data: {
-        name: input.name.trim(),
-        role: input.role,
-        phone: input.phone || '',
-      },
-    },
-  });
-
-  if (signUpErr) throw new Error(signUpErr.message);
-  const uid = signUpData.user?.id || crypto.randomUUID();
-
-  const { data: rpcData, error: rpcErr } = await supabase.rpc('admin_upsert_company_user', {
-    p_uid: uid,
-    p_email: input.email.trim().toLowerCase(),
-    p_name: input.name.trim(),
-    p_role: input.role,
-    p_phone: input.phone || null,
-    p_nip: input.nip || null,
-  });
-
-  if (rpcErr) {
-    const { data: existing } = await supabase
-      .from('users')
-      .select('id, name, email, nip, phone, role, is_active, created_at')
-      .eq('email', input.email.trim().toLowerCase())
-      .maybeSingle();
-    if (existing) return existing as AdminUser;
-    throw new Error(rpcErr.message);
-  }
-
-  return rpcData as AdminUser;
+  if (!getTargetCompanyId()) throw new Error('Perusahaan belum dipilih.');
+  const result = await api.post<{ user: AdminUser; confirmed: boolean }>('/admin/users', input);
+  if (!result.confirmed || !result.user?.id) throw new Error('Status akun belum dapat dipastikan. Muat ulang daftar pengguna.');
+  return result.user;
 }
 
 export async function suspendUser(id: string): Promise<void> {
+  await verifyFieldworkAccountTarget(id);
   const { error } = await supabase.rpc('admin_set_user_active', { p_user_id: id, p_active: false });
   if (error) throw new Error(error.message);
 }
 
 export async function activateUser(id: string): Promise<void> {
+  await verifyFieldworkAccountTarget(id);
   const { error } = await supabase.rpc('admin_set_user_active', { p_user_id: id, p_active: true });
   if (error) throw new Error(error.message);
 }
 
 export async function deleteUser(id: string): Promise<void> {
+  await verifyFieldworkAccountTarget(id);
   const { error } = await supabase.rpc('admin_delete_company_user', { p_user_id: id });
   if (error) throw new Error(error.message);
 }
@@ -573,5 +629,7 @@ export async function purgeOldPhotos(olderThanMonths = 2): Promise<PhotoPurgeRes
 }
 
 export async function resetUserPassword(id: string, email: string): Promise<string> {
-  return resetAccountPasswordToDefault(email, id);
+  const target = await verifyFieldworkAccountTarget(id);
+  if (target.email !== email) throw new ApiError(403, 'Alamat akun sudah berubah. Muat ulang daftar akun.');
+  return sendPasswordResetEmail(target.email);
 }

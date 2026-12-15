@@ -1,3 +1,4 @@
+import { publicAppOrigin } from '@/shared/lib/publicAppOrigin';
 import React, { useState, useEffect } from "react";
 import {
     Building2, Plus, RefreshCw, AlertCircle, Loader2,
@@ -68,6 +69,10 @@ export function CompaniesPage() {
     }, []);
 
     const handleChangeCompanyStatus = async (companyId: string, status: "ACTIVE" | "TRIAL" | "SUSPENDED" | "EXPIRED") => {
+        const impactMsg = status === "SUSPENDED"
+            ? "Menangguhkan (SUSPEND) perusahaan ini akan membatasi akses seluruh pengguna tenant terkait. Lanjutkan?"
+            : `Ubah status perusahaan tenant menjadi ${status}?`;
+        if (!window.confirm(impactMsg)) return;
         setBusyId(companyId);
         try {
             await setCompanyStatus(companyId, status);
@@ -98,6 +103,7 @@ export function CompaniesPage() {
         try {
             await generateInvite("SUPERADMIN", {
                 companyId: company.id,
+                companyName: company.name,
                 createdBy: user.uid,
             });
             const updatedInvites = await getInvitesByCompany(company.id, "SUPERADMIN");
@@ -149,8 +155,8 @@ export function CompaniesPage() {
                             <h1 className="text-base sm:text-lg font-extrabold text-[var(--text-primary)]">
                                 Konsol SaaS — Kelola Perusahaan &amp; Token Undangan Superadmin
                             </h1>
-                            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-slate-900 text-white">
-                                PRIVATE CONSOLE
+                            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-[#1A5C38] text-white">
+                                KONTEKS PLATFORM SAAS • ISOLASI MULTI-TENANT
                             </span>
                         </div>
                         <p className="text-xs text-[var(--text-secondary)] mt-0.5">
@@ -192,7 +198,7 @@ export function CompaniesPage() {
                         const superadmins = superadminsByCompany[c.id] || [];
                         const invites = invitesByCompany[c.id] || [];
                         const st = c.status || (c.isActive ? "ACTIVE" : "SUSPENDED");
-                        const origin = typeof window !== "undefined" ? window.location.origin : "";
+                        const origin = typeof window !== "undefined" ? publicAppOrigin() : "";
 
                         return (
                             <div

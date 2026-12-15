@@ -1,69 +1,20 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowLeft, ArrowRight, Check, Compass, Sparkles, X } from 'lucide-react';
+import { X } from 'lucide-react';
+import {
+  getMainGuideSectionCards,
+  getSpotlightStepsForTopic,
+  GuidePageId,
+  GuideTopicId,
+  isContextualSubpage,
+  resolveDefaultTopicForPage,
+  SpotlightStep,
+  TECH_FULL_TOUR_STEPS,
+} from './spotlightGuideSteps';
 
 export const TECH_GUIDE_STORAGE_KEY = 'fw_tech_guide_done_v1';
-
-export interface SpotlightStep {
-  id: string;
-  target: string;
-  title: string;
-  description: string;
-  /** Optional small tip shown quietly below description */
-  tip?: string;
-}
-
-export const TECH_TOUR_STEPS: SpotlightStep[] = [
-  {
-    id: 'header-status',
-    target: 'header-status',
-    title: 'Cek Sinyal & Antrean',
-    description:
-      'Di sini kelihatan HP lagi Online atau Offline. Kalau sinyal sempat hilang, data kerja tetap aman dan bisa dikirim ulang lewat sini.',
-  },
-  {
-    id: 'kpi-strip',
-    target: 'kpi-strip',
-    title: 'Ringkasan Kerja Hari Ini',
-    description:
-      'Sekali lihat langsung tahu berapa tugas hari ini, berapa yang sudah beres, dan mana yang masih menunggu.',
-  },
-  {
-    id: 'primary-task',
-    target: 'primary-task',
-    title: 'Tugas yang Harus Dikerjakan',
-    description:
-      'Ini jadwal paling dekat buat Anda. Tinggal pencet tombol hijau di bawahnya untuk langsung Check-in GPS atau lanjut isi laporan.',
-  },
-  {
-    id: 'quick-actions',
-    target: 'quick-actions',
-    title: 'Tambah Lokasi & Sinkron Cepat',
-    description:
-      'Ada tugas mendadak di lapangan? Pencet Tugas Baru. Mau perbarui jadwal terbaru dari kantor? Tinggal pencet Sinkron Data.',
-  },
-  {
-    id: 'upcoming-jobs',
-    target: 'upcoming-jobs',
-    title: 'Daftar Kunjungan Selanjutnya',
-    description:
-      'Semua lokasi berikutnya sudah urut di sini, jadi gampang atur rute tanpa bolak-balik tanya admin.',
-  },
-  {
-    id: 'nav-jobs-history',
-    target: 'nav-jobs-history',
-    title: 'Pindah ke Daftar Tugas & Riwayat',
-    description:
-      'Buka menu Tugas untuk cek jadwal Kemarin, Hari Ini, atau Besok. Menu Riwayat dipakai kalau mau unduh ulang PDF atau kirim WA ke customer.',
-  },
-  {
-    id: 'nav-profile',
-    target: 'nav-profile',
-    title: 'Atur Tampilan & Putar Ulang Panduan',
-    description:
-      'Di Profil Anda bisa ganti ke Mode Gelap (enak dipakai di basement), bersihkan cache foto, atau buka ulang panduan ini kapan saja.',
-  },
-];
+export { TECH_FULL_TOUR_STEPS as TECH_TOUR_STEPS };
+export type { SpotlightStep, GuidePageId, GuideTopicId };
 
 interface TargetRect {
   top: number;
@@ -74,17 +25,22 @@ interface TargetRect {
 
 interface TechnicianSpotlightGuideProps {
   mode: 'idle' | 'prompt' | 'tour';
-  onAcceptTour: () => void;
+  currentPage: string;
+  onNavigatePage: (page: GuidePageId) => void;
+  onAcceptTour: (topic?: GuideTopicId) => void;
   onDismiss: () => void;
   onComplete: () => void;
 }
 
 export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> = ({
   mode,
+  currentPage,
+  onNavigatePage,
   onAcceptTour,
   onDismiss,
   onComplete,
 }) => {
+  const [selectedTopic, setSelectedTopic] = useState<GuideTopicId>('all');
   const [stepIndex, setStepIndex] = useState(0);
   const [targetRect, setTargetRect] = useState<TargetRect | null>(null);
   const [viewport, setViewport] = useState(() => ({
@@ -92,22 +48,34 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
     height: typeof window !== 'undefined' ? window.innerHeight : 844,
   }));
 
-  // Build active steps matching currently mounted DOM targets (gracefully skips missing sections)
-  const activeSteps = useMemo(() => {
-    if (mode !== 'tour' || typeof document === 'undefined') return TECH_TOUR_STEPS;
-    const available = TECH_TOUR_STEPS.filter(step =>
-      Boolean(document.querySelector(`[data-tour="${step.target}"]`))
-    );
-    return available.length > 0 ? available : TECH_TOUR_STEPS;
-  }, [mode]);
+  const isSubpage = isContextualSubpage(currentPage);
+  const mainSectionCards = useMemo(() => getMainGuideSectionCards(), []);
 
   useEffect(() => {
-    if (mode === 'tour') {
+    if (mode === 'prompt') {
+      setSelectedTopic(resolveDefaultTopicForPage(currentPage));
       setStepIndex(0);
+    } else if (mode === 'idle') {
+      setTargetRect(null);
     }
-  }, [mode]);
+  }, [mode, currentPage]);
 
-  const currentStep = activeSteps[Math.min(stepIndex, activeSteps.length - 1)];
+  const activeSteps = useMemo(() => {
+    const resolved = getSpotlightStepsForTopic(selectedTopic);
+    return resolved.length > 0 ? resolved : TECH_FULL_TOUR_STEPS;
+  }, [selectedTopic]);
+
+  const safeIndex = Math.min(stepIndex, Math.max(0, activeSteps.length - 1));
+  const currentStep = activeSteps[safeIndex];
+
+  useEffect(() => {
+    if (mode !== 'tour' || !currentStep) return;
+    const mainTabs: GuidePageId[] = ['home', 'jobs', 'history', 'profile'];
+    if (mainTabs.includes(currentStep.page) && currentPage !== currentStep.page) {
+      onNavigatePage(currentStep.page);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    }
+  }, [mode, currentStep, currentPage, onNavigatePage]);
 
   const measureCurrentTarget = useCallback(() => {
     if (mode !== 'tour' || !currentStep) {
@@ -125,6 +93,11 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
     }
 
     const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) {
+      setTargetRect(null);
+      return;
+    }
+
     const pad = 6;
     const top = Math.max(4, r.top - pad);
     const left = Math.max(4, r.left - pad);
@@ -139,42 +112,47 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
     });
   }, [mode, currentStep]);
 
-  // Scroll target smoothly into comfortable view & keep cutout locked on resize/scroll
   useLayoutEffect(() => {
     if (mode !== 'tour' || !currentStep) return;
 
-    const el = document.querySelector(`[data-tour="${currentStep.target}"]`) as HTMLElement | null;
-    if (el) {
-      const rect = el.getBoundingClientRect();
-      const isStickyBottom = currentStep.target.startsWith('nav-');
-      const isTopHeader = currentStep.target === 'header-status';
-      if (!isStickyBottom && !isTopHeader) {
-        const outOfView = rect.top < 76 || rect.bottom > window.innerHeight - 170;
-        if (outOfView) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      } else if (isTopHeader && window.scrollY > 20) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-    }
+    const scrollAndMeasure = () => {
+      const el = document.querySelector(`[data-tour="${currentStep.target}"]`) as HTMLElement | null;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const isStickyBottom =
+          currentStep.target.startsWith('nav-') || currentStep.target === 'summary-actions';
+        const isTopHeader = currentStep.target === 'header-status';
 
-    measureCurrentTarget();
-    const t1 = window.setTimeout(measureCurrentTarget, 180);
-    const t2 = window.setTimeout(measureCurrentTarget, 380);
+        if (!isStickyBottom && !isTopHeader) {
+          const outOfView = rect.top < 72 || rect.bottom > window.innerHeight - 185;
+          if (outOfView) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        } else if (isTopHeader && window.scrollY > 20) {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      }
+      measureCurrentTarget();
+    };
+
+    scrollAndMeasure();
+    const t0 = window.setTimeout(scrollAndMeasure, 70);
+    const t1 = window.setTimeout(measureCurrentTarget, 220);
+    const t2 = window.setTimeout(measureCurrentTarget, 440);
 
     const handleReposition = () => measureCurrentTarget();
     window.addEventListener('resize', handleReposition);
     window.addEventListener('scroll', handleReposition, true);
 
     return () => {
+      window.clearTimeout(t0);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
       window.removeEventListener('resize', handleReposition);
       window.removeEventListener('scroll', handleReposition, true);
     };
-  }, [mode, currentStep, measureCurrentTarget]);
+  }, [mode, currentStep, currentPage, measureCurrentTarget]);
 
-  // Escape key closes prompt or tour safely
   useEffect(() => {
     if (mode === 'idle') return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -188,75 +166,143 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
 
   if (mode === 'idle') return null;
 
+  const startTopicTour = (topic: GuideTopicId) => {
+    setSelectedTopic(topic);
+    setStepIndex(0);
+    onAcceptTour(topic);
+  };
+
   // =========================================================================
-  // PHASE 1: OPT-IN PROMPT MODAL (FRIENDLY EVERYDAY INDONESIAN)
+  // PHASE 1: CLEAN MINIMAL GUIDE SHEET (NO DECORATIVE ICON CLUTTER)
   // =========================================================================
   if (mode === 'prompt') {
+    const contextualSteps = isSubpage ? getSpotlightStepsForTopic(currentPage) : [];
+    const contextualHeading =
+      currentPage === 'worksheet' ? 'Panduan Isi Laporan' : 'Panduan Hasil Laporan & PDF';
+    const contextualDesc =
+      currentPage === 'worksheet'
+        ? 'Langkah singkat cara simpan lokasi GPS, isi temuan, rekam suara, sampai tanda tangan.'
+        : 'Cara cek peta lokasi, foto bukti, simpan PDF ke HP, dan kirim lewat WhatsApp.';
+
     return (
       <AnimatePresence>
         <div
-          className="fixed inset-0 z-[150] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-[#070c12]/72 backdrop-blur-xs"
+          className="fixed inset-0 z-[150] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-[#070c12]/70 backdrop-blur-xs"
           onClick={onDismiss}
         >
           <motion.div
             role="dialog"
             aria-modal="true"
             aria-labelledby="guide-prompt-title"
-            initial={{ opacity: 0, y: 20, scale: 0.98 }}
+            data-testid="spotlight-guide-prompt"
+            initial={{ opacity: 0, y: 16, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 16 }}
+            exit={{ opacity: 0, y: 12 }}
             transition={{ duration: 0.16, ease: 'easeOut' }}
             onClick={e => e.stopPropagation()}
-            className="tech-lite-shell bg-[var(--tl-card)] text-[var(--tl-text)] rounded-t-3xl sm:rounded-2xl w-full max-w-[390px] shadow-2xl overflow-hidden"
+            className="tech-lite-shell bg-[var(--tl-card)] text-[var(--tl-text)] border border-[var(--tl-border)] rounded-t-2xl sm:rounded-2xl w-full max-w-[390px] shadow-2xl overflow-hidden"
           >
-            <div className="px-5 pt-5 pb-4 space-y-3">
+            {/* Header — Plain Typography + Functional Close Button Only */}
+            <div className="px-5 pt-5 pb-4 space-y-4">
               <div className="flex items-start justify-between gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] flex items-center justify-center shrink-0">
-                  <Compass size={20} />
+                <div className="space-y-1">
+                  <h2
+                    id="guide-prompt-title"
+                    className="text-[17px] font-bold text-[var(--tl-text)] leading-snug"
+                  >
+                    {isSubpage ? contextualHeading : 'Panduan Aplikasi'}
+                  </h2>
+                  <p className="text-[13px] text-[var(--tl-text-variant)] leading-relaxed">
+                    {isSubpage
+                      ? contextualDesc
+                      : 'Pilih menu yang ingin dipelajari, atau mulai dari awal.'}
+                  </p>
                 </div>
                 <button
                   type="button"
                   onClick={onDismiss}
-                  aria-label="Tutup ajakan panduan"
-                  className="w-8 h-8 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-text-variant)] flex items-center justify-center cursor-pointer"
+                  aria-label="Tutup panduan"
+                  className="w-8 h-8 rounded-lg hover:bg-[var(--tl-low)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center cursor-pointer shrink-0 transition-colors"
                 >
-                  <X size={15} />
+                  <X size={16} />
                 </button>
               </div>
 
-              <div className="space-y-1.5">
-                <h2
-                  id="guide-prompt-title"
-                  className="text-[15.5px] font-bold text-[var(--tl-text)] leading-snug"
-                >
-                  Kenalan Singkat dengan Aplikasi?
-                </h2>
-                <p className="text-[12px] text-[var(--tl-text-variant)] leading-relaxed">
-                  Kami tunjukkan fungsi tombol-tombol penting satu per satu, cuma butuh 30 detik biar makin lancar kerja di lapangan.
-                </p>
-              </div>
+              {isSubpage ? (
+                <ol className="rounded-xl border border-[var(--tl-border)] divide-y divide-[var(--tl-border)] overflow-hidden">
+                  {contextualSteps.map((step, idx) => (
+                    <li
+                      key={step.id}
+                      className="px-3.5 py-2.5 flex items-baseline gap-2.5 text-[13px] bg-[var(--tl-card)]"
+                    >
+                      <span className="font-mono text-[11.5px] font-semibold text-[var(--tl-text-variant)] tabular-nums shrink-0">
+                        {idx + 1}.
+                      </span>
+                      <span className="font-medium text-[var(--tl-text)]">
+                        {step.title}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <div className="space-y-3">
+                  {/* Single Divided Grid Container — Zero Nested Card Clutter */}
+                  <div className="rounded-xl border border-[var(--tl-border)] overflow-hidden">
+                    <div className="px-3.5 py-2 bg-[var(--tl-low)] border-b border-[var(--tl-border)] flex items-center justify-between text-[12px]">
+                      <span className="font-semibold text-[var(--tl-text)]">Pilih bagian</span>
+                      <span className="text-[var(--tl-text-variant)] tabular-nums">
+                        {TECH_FULL_TOUR_STEPS.length} langkah
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 bg-[var(--tl-border)] gap-px">
+                      {mainSectionCards.map(sec => (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          data-testid={`guide-topic-${sec.id}`}
+                          onClick={() => startTopicTour(sec.id)}
+                          className="p-3.5 bg-[var(--tl-card)] hover:bg-[var(--tl-low)] text-left transition-colors cursor-pointer flex flex-col justify-start gap-1"
+                        >
+                          <div className="w-full flex items-baseline justify-between gap-2">
+                            <span className="text-[13px] font-bold text-[var(--tl-text)]">
+                              {sec.label}
+                            </span>
+                            <span className="text-[11px] text-[var(--tl-text-variant)] tabular-nums shrink-0">
+                              {sec.stepCount}
+                            </span>
+                          </div>
+                          <p className="text-[11.5px] text-[var(--tl-text-variant)] leading-snug">
+                            {sec.subtitle}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-              <div className="rounded-xl bg-[var(--tl-low)] px-3.5 py-2.5 flex items-center gap-2.5 text-[11.5px] text-[var(--tl-text-variant)]">
-                <Sparkles size={14} className="text-[var(--tl-secondary)] shrink-0" />
-                <span>Bagian yang dijelaskan akan disorot terang agar langsung kelihatan.</span>
-              </div>
+                  {/* Plain Quiet Footnote — No Sparkle Icon, No Extra Box */}
+                  <p className="text-[12px] text-[var(--tl-text-variant)] leading-relaxed">
+                    Untuk panduan isi laporan dan simpan PDF, tekan tombol{' '}
+                    <strong className="text-[var(--tl-text)]">?</strong> saat membuka tugas.
+                  </p>
+                </div>
+              )}
             </div>
 
-            <div className="px-5 pt-1 pb-6 sm:pb-5 flex items-center gap-2.5">
+            <div className="px-5 py-3.5 pb-6 sm:pb-4 border-t border-[var(--tl-border)] bg-[var(--tl-low)]/60 flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={onDismiss}
-                className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-text)] text-[12px] font-semibold cursor-pointer"
+                className="flex-1 min-h-[42px] px-3 rounded-xl bg-[var(--tl-card)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[var(--tl-text)] text-[13px] font-semibold cursor-pointer transition-colors"
               >
-                Lewati dulu
+                Tutup
               </button>
               <button
                 type="button"
-                onClick={onAcceptTour}
-                className="flex-[1.35] min-h-[44px] px-4 rounded-xl bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] text-[12px] font-bold inline-flex items-center justify-center gap-1.5 shadow-sm active:scale-[0.98] cursor-pointer"
+                data-testid="guide-start-all-btn"
+                onClick={() => startTopicTour(isSubpage ? currentPage : 'all')}
+                className="flex-[1.45] min-h-[42px] px-4 rounded-xl bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] text-[13px] font-bold active:scale-[0.98] cursor-pointer transition-colors"
               >
-                <span>Ya, Mulai Panduan</span>
-                <ArrowRight size={14} />
+                {isSubpage ? 'Mulai Panduan' : 'Mulai dari Awal'}
               </button>
             </div>
           </motion.div>
@@ -266,14 +312,13 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
   }
 
   // =========================================================================
-  // PHASE 2: INTERACTIVE SPOTLIGHT OVERLAY (DIMMED BLACK + CRISP WHITE FOCUS)
+  // PHASE 2: INTERACTIVE SPOTLIGHT OVERLAY
   // =========================================================================
   const totalSteps = activeSteps.length;
-  const isFirst = stepIndex === 0;
-  const isLast = stepIndex >= totalSteps - 1;
-  const progressPct = Math.round(((stepIndex + 1) / totalSteps) * 100);
+  const isFirst = safeIndex === 0;
+  const isLast = safeIndex >= totalSteps - 1;
+  const progressPct = Math.round(((safeIndex + 1) / totalSteps) * 100);
 
-  // Smart tooltip vertical placement (never hides the highlighted target or overflows screen)
   const tooltipStyle: { left: number; width: number; top?: number; bottom?: number } = (() => {
     const horizontalMargin = 12;
     const cardWidth = Math.min(366, viewport.width - horizontalMargin * 2);
@@ -286,15 +331,15 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
     const spaceBelow = viewport.height - (targetRect.top + targetRect.height);
     const spaceAbove = targetRect.top;
 
-    if (spaceBelow >= 215 || (spaceBelow >= spaceAbove && spaceBelow >= 175)) {
+    if (spaceBelow >= 230 || (spaceBelow >= spaceAbove && spaceBelow >= 185)) {
       return {
         left,
         width: cardWidth,
-        top: Math.min(viewport.height - 200, targetRect.top + targetRect.height + 14),
+        top: Math.min(viewport.height - 220, targetRect.top + targetRect.height + 14),
       };
     }
 
-    if (spaceAbove >= 195) {
+    if (spaceAbove >= 210) {
       return {
         left,
         width: cardWidth,
@@ -302,7 +347,6 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
       };
     }
 
-    // Fallback for very tall highlighted cards: dock comfortably at bottom
     return {
       left,
       width: cardWidth,
@@ -315,9 +359,9 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
       className="fixed inset-0 z-[150] pointer-events-auto"
       role="dialog"
       aria-modal="true"
+      data-testid="spotlight-guide-overlay"
       aria-label={`Panduan Aplikasi: ${currentStep.title}`}
     >
-      {/* Dimmed Black Backdrop with Crisp Cutout Window over the Focused Feature */}
       <svg
         className="fixed inset-0 w-full h-full pointer-events-auto"
         width={viewport.width}
@@ -350,7 +394,6 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
         />
       </svg>
 
-      {/* Bright White Spotlight Ring Framing the Focused Element */}
       {targetRect && (
         <div
           aria-hidden="true"
@@ -366,72 +409,86 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
         />
       )}
 
-      {/* Floating Crisp Explanation Card */}
       <motion.div
         key={currentStep.id}
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.16, ease: 'easeOut' }}
         style={tooltipStyle}
-        className="fixed z-[151] tech-lite-shell bg-white dark:bg-[#1e2722] text-[#0d1c2e] dark:text-[#f0f4f1] rounded-2xl shadow-2xl border border-black/8 dark:border-white/15 overflow-hidden"
+        data-testid="spotlight-guide-card"
+        className="fixed z-[151] tech-lite-shell bg-[var(--tl-card)] text-[var(--tl-text)] rounded-2xl shadow-2xl border border-[var(--tl-border-strong)] overflow-hidden"
       >
-        {/* Thin Progress Bar */}
-        <div className="h-1 w-full bg-slate-100 dark:bg-white/10">
+        <div className="h-1 w-full bg-[var(--tl-low)]">
           <div
-            className="h-full bg-[#006c48] dark:bg-[#5cc48b] transition-all duration-200"
+            className="h-full bg-[var(--tl-secondary)] transition-all duration-200"
             style={{ width: `${progressPct}%` }}
           />
         </div>
 
         <div className="p-4 space-y-3">
-          {/* Step Counter & Close */}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-bold text-[#006c48] dark:text-[#5cc48b]">
-              Langkah {stepIndex + 1} dari {totalSteps}
-            </span>
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--tl-border)]">
+            <div className="flex items-center gap-1.5 min-w-0 text-[12px]">
+              <span
+                data-testid="spotlight-section-label"
+                className="font-semibold text-[var(--tl-primary)] dark:text-[var(--tl-secondary)] truncate"
+              >
+                {currentStep.sectionLabel}
+              </span>
+              <span className="text-[var(--tl-outline)]" aria-hidden="true">·</span>
+              <span
+                data-testid="spotlight-step-counter"
+                className="text-[var(--tl-text-variant)] tabular-nums shrink-0"
+              >
+                {safeIndex + 1} dari {totalSteps}
+              </span>
+            </div>
             <button
               type="button"
               onClick={onDismiss}
               aria-label="Tutup panduan"
-              className="w-7 h-7 rounded-full bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 flex items-center justify-center cursor-pointer"
+              className="w-7 h-7 rounded-lg hover:bg-[var(--tl-low)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center cursor-pointer shrink-0 transition-colors"
             >
-              <X size={14} />
+              <X size={15} />
             </button>
           </div>
 
-          {/* Everyday Indonesian Title & Copy */}
-          <div className="space-y-1">
-            <h3 className="text-[14.5px] font-bold leading-snug text-[#0d1c2e] dark:text-[#f0f4f1]">
+          <div className="space-y-1.5">
+            <h3 className="text-[15px] font-bold leading-snug text-[var(--tl-text)]">
               {currentStep.title}
             </h3>
-            <p className="text-[12px] leading-relaxed text-[#414844] dark:text-[#b7c4bc]">
+            <p className="text-[13px] leading-relaxed text-[var(--tl-text-variant)]">
               {currentStep.description}
             </p>
+            {currentStep.tip && (
+              <p className="text-[12px] leading-snug text-[var(--tl-text-variant)] pt-1">
+                Catatan: {currentStep.tip}
+              </p>
+            )}
           </div>
 
-          {/* Incremental Controls */}
           <div className="pt-1 flex items-center justify-between gap-2">
             {isFirst ? (
               <button
                 type="button"
                 onClick={onDismiss}
-                className="min-h-[40px] px-3 rounded-xl text-[12px] font-semibold text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+                className="min-h-[40px] px-3 rounded-xl border border-[var(--tl-border)] text-[12.5px] font-semibold text-[var(--tl-text-variant)] hover:bg-[var(--tl-low)] cursor-pointer transition-colors"
               >
-                Lewati
+                Tutup
               </button>
             ) : (
               <button
                 type="button"
+                data-testid="spotlight-prev-btn"
                 onClick={() => setStepIndex(i => Math.max(0, i - 1))}
-                className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-white/10 hover:bg-slate-200 dark:hover:bg-white/15 text-[12px] font-semibold text-[#0d1c2e] dark:text-[#f0f4f1] inline-flex items-center gap-1 cursor-pointer"
+                className="min-h-[40px] px-3.5 rounded-xl bg-[var(--tl-low)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[12.5px] font-semibold text-[var(--tl-text)] cursor-pointer transition-colors"
               >
-                <ArrowLeft size={13} />
-                <span>Kembali</span>
+                Kembali
               </button>
             )}
 
             <button
               type="button"
+              data-testid="spotlight-next-btn"
               onClick={() => {
                 if (isLast) {
                   onComplete();
@@ -439,19 +496,9 @@ export const TechnicianSpotlightGuide: React.FC<TechnicianSpotlightGuideProps> =
                   setStepIndex(i => Math.min(totalSteps - 1, i + 1));
                 }
               }}
-              className="min-h-[40px] px-4 rounded-xl bg-[#012d1d] dark:bg-[#4b9b70] hover:opacity-95 text-white text-[12px] font-bold inline-flex items-center gap-1.5 shadow-sm active:scale-[0.98] cursor-pointer"
+              className="min-h-[40px] px-4 rounded-xl bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] text-[12.5px] font-bold active:scale-[0.98] cursor-pointer transition-colors"
             >
-              {isLast ? (
-                <>
-                  <Check size={14} />
-                  <span>Selesai, Mengerti</span>
-                </>
-              ) : (
-                <>
-                  <span>Lanjut</span>
-                  <ArrowRight size={14} />
-                </>
-              )}
+              {isLast ? 'Selesai' : 'Lanjut'}
             </button>
           </div>
         </div>

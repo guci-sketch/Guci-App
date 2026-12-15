@@ -327,12 +327,6 @@ export interface SPK {
     lokasi: string;
     notes: string;
     alatPekerjaan?: string[];
-    kunjunganKe?: number;
-    totalTargetKunjungan?: number;
-    tipeKunjungan?: string;
-    labelTahap?: string;
-    technicianSignature?: string;
-    customerSignature?: string;
     companyId: string;
     createdAt: Date;
     createdBy: string;
@@ -419,8 +413,16 @@ export interface DocumentationPhoto {
   distanceToProject: number;
   isWithinRadius: boolean;
   capturedAt: string;
-  metadata: { projectName?: string; executorName?: string; caption?: string | null };
+  metadata: {
+    projectName?: string;
+    executorName?: string;
+    caption?: string | null;
+    pdfSnapshotUrl?: string | null;
+    rawArchivedAt?: string | null;
+  };
   purgedAt?: string | null;
+  pdfSnapshotUrl?: string | null;
+  rawArchivedAt?: string | null;
   url: string;
 }
 
@@ -438,6 +440,8 @@ export interface RiskEvent {
 
 export interface WorkReport {
   id: string;
+  workDate?: string | null;
+  workNotes?: string | null;
   projectId: string;
   projectName: string;
   clientName: string;
@@ -445,8 +449,6 @@ export interface WorkReport {
   projectLatitude: number;
   projectLongitude: number;
   projectRadius: number;
-  workDate?: string | null;
-  workNotes?: string | null;
   scheduledStartTime: string;
   serviceType: ServiceType;
   focusTarget?: string | null;
@@ -456,6 +458,7 @@ export interface WorkReport {
   warrantyMonths: number;
   nextServiceDate?: string | null;
   executorId: string;
+  executorRole?: UserRole | null;
   executorName: string;
   executorEmail: string;
   status: WorkReportStatus;

@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from '@/shared/lib/supabase';
 import {
-    useAuthStore,
+    saveRememberedEmail,
     readRememberMeFlag,
     readRememberedEmail,
 } from '@/app/store/authStore';
@@ -14,48 +14,20 @@ import {
     X,
     CheckCircle2,
 } from "lucide-react";
-import type { AppUser } from '@/entities/types';
-import { fetchAppUser } from '@/shared/api/authProfile';
-import { readPendingInvite, repairPendingInviteUser } from '@/shared/api/inviteService';
+import { useAuth } from '@/app/providers/AuthContext';
 import { sendPasswordResetEmail } from '@/shared/api/auth';
 
-const QUICK_LOGIN_ACCOUNTS = [
-    {
-        label: "Direktur",
-        roleBadge: "DIREKTUR",
-        email: "direktur@gucimaspratama.co.id",
-        pw: "GuciEmas123!",
-    },
-    {
-        label: "Admin Operasional",
-        roleBadge: "ADMIN",
-        email: "admin@gucimaspratama.co.id",
-        pw: "GuciEmas123!",
-    },
-    {
-        label: "Marketing / Surveyor",
-        roleBadge: "MARKETING",
-        email: "surveyor@gucimaspratama.co.id",
-        pw: "GuciEmas123!",
-    },
-    {
-        label: "Teknisi Lapangan",
-        roleBadge: "TEKNISI",
-        email: "teknisi@gucimaspratama.co.id",
-        pw: "GuciEmas123!",
-    },
-    {
-        label: "Gudang & Kimia",
-        roleBadge: "GUDANG",
-        email: "gudang@gucimaspratama.co.id",
-        pw: "GuciEmas123!",
-    },
-];
+// These credentials are public in a browser build. Enable ONLY on a disposable
+// demo staging database; use normal sign-in on all production deployments.
+const QUICK_LOGIN_ACCOUNTS = import.meta.env.VITE_FIELDWORK_DEMO_LOGIN === 'true' ? [
+    { label: "Admin Operasional", roleBadge: "ADMIN", email: import.meta.env.VITE_FIELDWORK_DEMO_ADMIN_EMAIL, pw: import.meta.env.VITE_FIELDWORK_DEMO_ADMIN_PASSWORD },
+    { label: "Teknisi Lapangan", roleBadge: "TEKNISI", email: import.meta.env.VITE_FIELDWORK_DEMO_TECH_EMAIL, pw: import.meta.env.VITE_FIELDWORK_DEMO_TECH_PASSWORD },
+].filter(acc => Boolean(acc.email && acc.pw)) : [];
 
 export function LoginPage() {
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
-    const { setUser } = useAuthStore();
+    const { authError, refreshUser } = useAuth();
     const [email, setEmail] = useState(() => readRememberedEmail());
     const [password, setPassword] = useState("");
     const [rememberMe, setRememberMe] = useState<boolean>(() => readRememberMeFlag());
@@ -99,55 +71,17 @@ export function LoginPage() {
         const cleanEmail = loginEmail.trim().toLowerCase();
 
         try {
-            let { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
+            const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
                 email: cleanEmail,
                 password: loginPassword,
             });
-
-            if (authErr) {
-                const pending = readPendingInvite();
-                const repairedViaRpc = await repairPendingInviteUser(
-                    cleanEmail,
-                    pending?.token,
-                    pending?.name
-                );
-
-                let repairedViaApi = false;
-                if (!repairedViaRpc) {
-                    try {
-                        const confirmRes = await fetch("/api/auth/auto-confirm-email", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                                email: cleanEmail,
-                                token: pending?.token,
-                                name: pending?.name,
-                            }),
-                        });
-                        const rawText = await confirmRes.text();
-                        const confirmData = rawText ? JSON.parse(rawText) : null;
-                        repairedViaApi = Boolean(confirmData?.success);
-                    } catch {
-                        /* abaikan jika API backend tidak aktif */
-                    }
-                }
-
-                if (repairedViaRpc || repairedViaApi) {
-                    const retry = await supabase.auth.signInWithPassword({
-                        email: cleanEmail,
-                        password: loginPassword,
-                    });
-                    authData = retry.data;
-                    authErr = retry.error;
-                }
-            }
 
             if (authErr || !authData.user) {
                 if (authErr) {
                     const errLower = authErr.message.toLowerCase();
                     if (errLower.includes("not confirmed") || errLower.includes("unconfirmed")) {
                         throw new Error(
-                            "Email akun Anda belum terkonfirmasi di Supabase. Jalankan file SQL `06_fix_invite_auth_and_autoconfirm.sql` di Supabase SQL Editor untuk mengaktifkan seluruh akun undangan secara otomatis."
+                            "Email akun Anda belum terkonfirmasi. Ikuti tautan undangan resmi atau hubungi Admin."
                         );
                     }
                     if (errLower.includes("invalid login credentials")) {
@@ -160,15 +94,10 @@ export function LoginPage() {
                 throw new Error("Login gagal. Silakan coba lagi.");
             }
 
-            const res = await fetchAppUser(authData.user.id);
-            if (!res.user) {
-                await supabase.auth.signOut();
-                setError(res.message ?? "Akun tidak ditemukan pada tabel pengguna perusahaan.");
-                return;
-            }
-            const appUser: AppUser = res.user;
-            setUser(appUser, rememberMe);
-            navigate("/");
+            saveRememberedEmail(cleanEmail, rememberMe);
+            // AuthProvider processes the SIGNED_IN event and redirects only after
+            // a valid profile is loaded. Avoid competing profile fetch/sign-out.
+
         } catch (err: any) {
             setError(err.message || "Email atau kata sandi salah. Silakan periksa kembali.");
         } finally {
@@ -228,10 +157,10 @@ export function LoginPage() {
 
                 <div className="max-w-md relative z-10 my-auto">
                     <h1 className="text-3xl xl:text-4xl font-bold leading-tight tracking-[-0.03em] text-white mb-3">
-                        Laporan Kerja Digital.
+                        Laporan Kerja Digital
                     </h1>
                     <p className="text-sm xl:text-base leading-relaxed text-[#dbe8df]">
-                        Kelola penugasan, validasi geolocation Haversine, dan dokumentasi pekerjaan lapangan dalam satu tempat.
+                        Penugasan, verifikasi lokasi GPS, dan laporan pekerjaan lapangan.
                     </p>
                 </div>
 
@@ -265,7 +194,7 @@ export function LoginPage() {
                         Masuk
                     </h2>
                     <p className="text-sm text-[var(--text-secondary)] mb-6">
-                        Gunakan akun perusahaan Anda untuk melanjutkan.
+                        Masuk dengan akun perusahaan.
                     </p>
 
                     <form onSubmit={handleLogin} className="space-y-4">
@@ -327,9 +256,10 @@ export function LoginPage() {
                             </button>
                         </div>
 
-                        {error && (
-                            <div className="text-[#943838] dark:text-rose-200 bg-[#fcecec] dark:bg-rose-950/50 border border-[#f5c2c2] dark:border-rose-800 rounded-[10px] p-3 text-xs font-medium leading-relaxed">
-                                {error}
+                        {(error || authError) && (
+                            <div role="alert" className="text-[#943838] dark:text-rose-200 bg-[#fcecec] dark:bg-rose-950/50 border border-[#f5c2c2] dark:border-rose-800 rounded-[10px] p-3 text-xs font-medium leading-relaxed">
+                                {error || authError}
+                                {!error && authError && <button type="button" onClick={() => void refreshUser()} className="block mt-2 underline font-semibold">Coba muat profil kembali</button>}
                             </div>
                         )}
 
@@ -348,13 +278,13 @@ export function LoginPage() {
                         </button>
                     </form>
 
-                    {/* Shortcut Akses Cepat (1-Klik langsung ke Supabase Auth) */}
-                    <div className="mt-5 pt-4 border-t border-[var(--border-subtle)] space-y-2.5">
+                    {/* Shortcut Akses Cepat hanya staging demo eksplisit */}
+                    {QUICK_LOGIN_ACCOUNTS.length > 0 && <div className="mt-5 pt-4 border-t border-[var(--border-subtle)] space-y-2.5">
                         <div className="flex items-center justify-between">
                             <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                                Shortcut Login (1-Klik)
+                                Akun Demo
                             </span>
-                            <span className="text-[10px] text-[var(--text-muted)]">5 Peran Staf</span>
+                            
                         </div>
 
                         <div className="grid grid-cols-2 gap-2">
@@ -379,7 +309,7 @@ export function LoginPage() {
                                 </button>
                             ))}
                         </div>
-                    </div>
+                    </div>}
                 </div>
             </section>
 

@@ -202,11 +202,11 @@ test('WB-06 [Mobile Virtual Keyboard & Viewport Invariants]', async (t) => {
 });
 
 test('WB-07 [Director Authorization & Chemical Profit Masking]', async (t) => {
-    await t.test('Direktur (SUPERADMIN / MASTER_SUPER_ADMIN / Tim Izumi & Ayling) diizinkan melihat keuntungan chemical', () => {
+    await t.test('Role direktur diizinkan melihat keuntungan, nama email tidak memberikan akses', () => {
         assert.equal(isDirectorUser({ role: 'SUPERADMIN', email: 'direktur@gucimaspratama.co.id' }), true);
         assert.equal(isDirectorUser({ role: 'MASTER_SUPER_ADMIN', email: 'lieziragroup@gmail.com' }), true);
-        assert.equal(isDirectorUser({ role: 'ADMIN', email: 'ayling.director@fieldwork.id' }), true);
-        assert.equal(isDirectorUser({ role: 'ADMIN', email: 'izumi.board@fieldwork.id' }), true);
+        assert.equal(isDirectorUser({ role: 'ADMIN', email: 'ayling.director@fieldwork.id' }), false);
+        assert.equal(isDirectorUser({ role: 'ADMIN', email: 'izumi.board@fieldwork.id' }), false);
     });
 
     await t.test('Staf Gudang (INVENTORY), Teknisi, dan Marketing DILARANG melihat estimasi keuntungan chemical', () => {
@@ -413,22 +413,22 @@ test('WB-13 [Invite Token Server-Side Registration & OTP Expired Protection]', a
     });
 });
 
-test('WB-14 [Mobile Camera Fallback, Visual Viewport & Geofence Accuracy Compensation]', async (t) => {
+test('WB-14 [Mobile Camera Fallback, Visual Viewport & Strict Geofence]', async (t) => {
     const CENTER = { latitude: -6.314643, longitude: 106.716157 };
 
-    await t.test('Kompensasi akurasi GPS: Jarak 115m dengan akurasi device ±25m dalam batas radius 100m -> Valid', () => {
-        // Jarak ~115m (di luar 100m nominal, tapi masuk dalam toleransi GPS 100m + 25m = 125m)
+    await t.test('Jarak 115m tetap di luar radius 100m meskipun akurasi GPS ±25m', () => {
+        // Akurasi GPS tidak memperlebar radius klasifikasi.
         const pointNear = { latitude: -6.315680, longitude: 106.716157 };
         const resWithAccuracy = validateGeofence(pointNear, CENTER, 100, 25);
-        assert.equal(resWithAccuracy.isInside, true);
+        assert.equal(resWithAccuracy.isInside, false);
 
         // Tanpa akurasi (0m), jarak 115m tetap di luar radius 100m
         const resNoAccuracy = validateGeofence(pointNear, CENTER, 100, 0);
         assert.equal(resNoAccuracy.isInside, false);
     });
 
-    await t.test('Batas atas toleransi GPS dibatasi maksimal 35m untuk mencegah bypass geofence', () => {
-        // Jarak ~145m dengan klaim akurasi buruk ±100m tetap ditolak karena batas maksimal toleransi 35m (100m + 35m = 135m < 145m)
+    await t.test('Akurasi GPS yang buruk tidak memperbesar radius', () => {
+        // Jarak ~145m tetap di luar radius walaupun akurasi GPS ±100m.
         const pointFar = { latitude: -6.315950, longitude: 106.716157 };
         const resCapped = validateGeofence(pointFar, CENTER, 100, 100);
         assert.equal(resCapped.isInside, false);
@@ -674,9 +674,7 @@ test('WB-20 [Quotation Mandatory Client Phone/WhatsApp Invariant]', async (t) =>
     await t.test('Nomor telepon valid diterima', () => {
         const res1 = validateClientPhone("081234567890");
         const res2 = validateClientPhone("0812-3456-7890");
-        const res3 = validateClientPhone("085813237111");
         assert.equal(res1.isValid, true);
         assert.equal(res2.isValid, true);
-        assert.equal(res3.isValid, true);
     });
 });

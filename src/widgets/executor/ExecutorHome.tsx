@@ -1,30 +1,41 @@
-import { motion, AnimatePresence } from 'framer-motion';
+import { reportFailure } from '@/shared/utils/fieldworkDiagnostics';
+import { isUsableLocation, requireUsableLocation } from '@/shared/utils/locationEvidence';
+import { attendanceSavedMessage, resolveAttendanceAnchor, resolveFieldSyncStatus } from './fieldAttendanceUi';
+import { fieldTaskDate, groupAssignedReportTasks } from './fieldTaskList';
+import { technicianDraftKey } from '@/shared/utils/offlineQueuePolicy';
+import { motion, AnimatePresence, LayoutGroup } from 'framer-motion';
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { WorkReport, Project, DocumentationPhoto, PhotoType, PhotoTag } from '@/entities/types';
+import { scopeTechnicianData, resolveSelectedTask } from '@/shared/utils/taskAccess';
 import { useAuth } from '@/app/providers/AuthContext';
 import { useTheme } from '@/shared/hooks/useTheme';
 import {
-  fetchMyWorkReports,
+  COLLAPSE_PANEL_VARIANTS,
+  MODAL_BACKDROP_VARIANTS,
+  MODAL_PANEL_VARIANTS,
+  MOTION_EASE,
+  MOTION_SPRING,
+  createExecutorPageVariants,
+  createTabContentVariants,
+  getExecutorPageDirection,
+  getSegmentDirection,
+  getStaggerDelay,
+} from '@/shared/lib/motion';
+import {
+  fetchMyTasksBundle,
   fetchWorkReport,
   checkIn,
   addProgressPhoto,
   checkOut,
   submitTreatment,
-  updateWorkReportTeam,
   TreatmentInput,
-  TeamMemberEntry,
+  EvidencePayload,
+  AttendanceStateUnknownError,
 } from '@/shared/api/workReports';
-import { supabase } from '@/shared/lib/supabase';
-import { createProject, fetchMyProjects, CreateProjectInput } from '@/shared/api/projects';
-import { ApiError } from '@/shared/api/client';
+import { createProject, CreateProjectInput } from '@/shared/api/projects';
+import { taskSyncError } from '@/shared/api/taskSync';
 import {
-  getQueueLength,
-  getPendingQueueSummary,
-  clearSafeTechnicianCache,
-  enqueue,
-  enqueueTreatment,
-  enqueueGps,
-  syncQueue,
+  getDeadLetters,
   QueuedAction,
 } from '@/shared/utils/offlineQueue';
 import { CameraCaptureModal } from '../camera/CameraCaptureModal';
@@ -32,12 +43,27 @@ import { CreateProjectModal } from './CreateProjectModal';
 import { PhotoViewerModal } from '../common/PhotoViewerModal';
 import { ChangePasswordModal } from '../auth/ChangePasswordModal';
 import { CustomerReviewFormModal } from './CustomerReviewFormModal';
+import { CheckoutHandoffModal } from './CheckoutHandoffModal';
+import { buildCheckoutEvidence, matchesPendingCheckout, prepareCheckout, type CheckoutReviewData, type PendingCheckout } from './checkoutFlow';
+import { ClaimableTasksPanel } from './ClaimableTasksPanel';
 import { TechnicianWorksheet, WorksheetClientPrefill } from './TechnicianWorksheet';
 import { CompletionPdfWaSheet } from './CompletionPdfWaSheet';
 import { NotificationsSheet, TechNotificationItem } from './NotificationsSheet';
 import { ConfirmActionModal, useConfirmAction } from './ConfirmActionModal';
 import { TechnicianSpotlightGuide, TECH_GUIDE_STORAGE_KEY } from './TechnicianSpotlightGuide';
+import { WorkHistoryPanel } from './WorkHistoryPanel';
+import { groupHistoryReportsByDate } from './workHistoryUtils';
+import {
+  isConnectionSnapshotUnstable,
+  isNetworkOfflineError,
+  loadTechnicianDataCache,
+  readBrowserConnectionSnapshot,
+  saveTechnicianDataCache,
+  withNetworkTimeout,
+} from './offlineSyncUtils';
 import { formatDistance, calculateDistanceMeters } from '@/shared/utils/geo';
+import { exportReportToPdf } from '@/shared/utils/pdfExport';
+import { formatFileSizeKb } from '@/shared/utils/pdfReportHelpers';
 import { postLocation } from '@/shared/api/location';
 import {
   AlertCircle,
@@ -54,6 +80,7 @@ import {
   ClipboardList,
   Clock,
   CloudOff,
+  Download,
   ExternalLink,
   HelpCircle,
   History,
@@ -63,27 +90,26 @@ import {
   LogOut,
   MapPin,
   Moon,
-  MoreVertical,
   Navigation,
   Phone,
   PlusCircle,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sun,
-  Trash2,
   User as UserIcon,
   Users,
   X,
 } from 'lucide-react';
 import {
-  DayBucket,
   formatDurationId,
   formatTimeWib,
-  formatWoCode,
-  getDayBucket,
+  formatTaskDisplayCode,
+  matchesTaskReference,
+  selectDayItems,
+  selectHomeSchedule,
   getInitials,
   getServiceLabel,
+  isSampleCompleteReport,
   isTermiteService,
 } from './techLiteUtils';
 
@@ -111,6 +137,9 @@ function ServiceLabel({ serviceType }: { serviceType?: string | null }) {
 }
 
 function StatusPill({ status }: { status: string }) {
+  if (status === 'DRAFT') {
+    return <span className="text-[10.5px] font-semibold text-[var(--tl-text-variant)]">Menunggu Admin</span>;
+  }
   if (status === 'WORKING') {
     return (
       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100/85 text-amber-800 dark:bg-amber-950/45 dark:text-amber-300 text-[10.5px] font-semibold whitespace-nowrap">
@@ -140,21 +169,20 @@ function StatusPill({ status }: { status: string }) {
   );
 }
 
-function GuciMasBrandLockup() {
+function FieldworkBrandLockup() {
   return (
-    <div className="flex items-center gap-2 min-w-0">
-      <div
-        aria-hidden="true"
-        className="w-8 h-8 rounded-xl bg-[var(--tl-primary)] text-[var(--tl-on-primary)] flex items-center justify-center shadow-xs shrink-0"
-      >
-        <ShieldCheck size={17} />
+    <div className="flex items-center gap-2.5 min-w-0">
+      <div aria-hidden="true" className="brand-mark emerald-bg">
+        <span />
+        <span />
+        <span />
       </div>
       <div className="min-w-0 leading-tight">
-        <strong className="block text-[13.5px] font-bold tracking-tight text-[var(--tl-text)] truncate">
-          GuciMas
+        <strong className="block text-[14px] font-bold tracking-tight text-[var(--tl-text)] truncate">
+          Fieldwork
         </strong>
-        <span className="block text-[10px] font-medium text-[var(--tl-secondary)] truncate">
-          Field Lite
+        <span className="block text-[10.5px] font-medium text-[var(--tl-text-variant)] truncate">
+          PT Guci Emas Pratama
         </span>
       </div>
     </div>
@@ -179,14 +207,20 @@ function formatFullDateId(date: Date = new Date()): string {
 }
 
 function formatShortDateId(dateStr?: string | null): string {
-  const d = dateStr ? new Date(dateStr) : new Date();
-  if (Number.isNaN(d.getTime())) {
-    return new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' });
-  }
+  if (!dateStr) return 'Tanggal belum ditetapkan';
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? `${dateStr}T00:00:00` : dateStr);
+  if (Number.isNaN(d.getTime())) return 'Tanggal belum ditetapkan';
   return d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 export const ExecutorHome: React.FC = () => {
+  const { user } = useAuth();
+  if (!user) return null;
+  // Remount when the active technician or company changes; don't flash the prior session.
+  return <ExecutorHomeSession key={`${user.uid}:${user.companyId}`} />;
+};
+
+const ExecutorHomeSession: React.FC = () => {
   const { user, logout } = useAuth();
   const { resolvedTheme, setTheme } = useTheme();
 
@@ -195,31 +229,51 @@ export const ExecutorHome: React.FC = () => {
     history: [],
   });
   const page = navState.current;
-  const setPage = useCallback((next: TechPage) => {
-    setNavState(prev => ({ current: next, history: prev.history }));
-  }, []);
   const [guideMode, setGuideMode] = useState<'idle' | 'prompt' | 'tour'>('idle');
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [isNetworkUnstable, setIsNetworkUnstable] = useState<boolean>(() =>
+    isConnectionSnapshotUnstable(readBrowserConnectionSnapshot())
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [showNotifications, setShowNotifications] = useState(false);
 
   // Menu Tugas filters (3-Day Temporal Switcher + All fallback)
-  const [taskDayTab, setTaskDayTab] = useState<'yesterday' | 'today' | 'tomorrow' | 'all'>('today');
+  const TASK_DAY_ORDER = ['yesterday', 'today', 'tomorrow', 'archive', 'all'] as const;
+  const [taskDayTab, setTaskDayTab] = useState<'yesterday' | 'today' | 'tomorrow' | 'archive' | 'all'>('today');
+  const [taskDateFilter, setTaskDateFilter] = useState('');
+  const [taskDayDir, setTaskDayDir] = useState<-1 | 0 | 1>(0);
+  const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Riwayat Pekerjaan filters (Search + Date Range + Category Pills)
-  const [historySearch, setHistorySearch] = useState('');
-  const [historyCategory, setHistoryCategory] = useState<'ALL' | 'AR' | 'PCO'>('ALL');
-  const [showDateFilter, setShowDateFilter] = useState(false);
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
+  const selectTaskDayTab = useCallback(
+    (nextTab: 'yesterday' | 'today' | 'tomorrow' | 'archive' | 'all') => {
+      setTaskDateFilter('');
+      setTaskDayTab(prev => {
+        if (prev === nextTab) return prev;
+        setTaskDayDir(getSegmentDirection(TASK_DAY_ORDER, prev, nextTab));
+        return nextTab;
+      });
+    },
+    []
+  );
+
+  const toggleJobDetails = useCallback((projectId: string) => {
+    setExpandedJobIds(prev => ({ ...prev, [projectId]: !prev[projectId] }));
+  }, []);
 
   // Data state
   const [reports, setReports] = useState<WorkReport[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [freshness, setFreshness] = useState<'loading' | 'fresh' | 'stale'>('loading');
+  const loadSequence = useRef(0);
+  const identity = user ? `${user.companyId}:${user.uid}` : '';
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
+  useEffect(() => { identityRef.current = identity; return () => { identityRef.current = ''; }; }, [identity]);
 
   // Offline Queue & Storage
   const [pendingCount, setPendingCount] = useState(0);
@@ -227,7 +281,7 @@ export const ExecutorHome: React.FC = () => {
     Array<{ id: string; action: QueuedAction; reportId: string; queuedAt: string }>
   >([]);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const attendanceNeedsRefresh = useRef(false);
 
   // Modals & Interactive States
   const [showCreateProject, setShowCreateProject] = useState(false);
@@ -236,33 +290,36 @@ export const ExecutorHome: React.FC = () => {
     report: WorkReport;
     photoTag?: PhotoTag;
   } | null>(null);
-  const [clientPrefill, setClientPrefill] = useState<WorksheetClientPrefill | null>(null);
-  const [checkoutEvidence, setCheckoutEvidence] = useState<{ report: WorkReport; evidence: any } | null>(() => {
-    try {
-      const cached = sessionStorage.getItem('fw_checkout');
-      return cached ? JSON.parse(cached) : null;
-    } catch {
-      return null;
-    }
-  });
+  // Only the non-sensitive handoff stage is rendered. PIC answers remain in this ref,
+  // scoped by identity + task and never written to local/session storage or offline queues.
+  const [checkoutHandoff, setCheckoutHandoff] = useState<
+    | { stage: 'PIC'; report: WorkReport; prefill: WorksheetClientPrefill }
+    | { stage: 'CHECKOUT'; report: WorkReport }
+    | null
+  >(null);
+  const pendingCheckoutRef = useRef<PendingCheckout | null>(null);
+  const checkoutCommitLock = useRef<symbol | null>(null);
   useEffect(() => {
-    if (checkoutEvidence) sessionStorage.setItem('fw_checkout', JSON.stringify(checkoutEvidence));
-    else sessionStorage.removeItem('fw_checkout');
-  }, [checkoutEvidence]);
+    try { sessionStorage.removeItem('fw_checkout'); } catch { /* storage unavailable */ }
+    pendingCheckoutRef.current = null;
+    checkoutCommitLock.current = null;
+    setCheckoutHandoff(null);
+    setActiveCameraAction(null);
+    return () => { pendingCheckoutRef.current = null; checkoutCommitLock.current = null; };
+  }, [identity]);
 
   const [viewingPhoto, setViewingPhoto] = useState<DocumentationPhoto | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
-  const [companyTechs, setCompanyTechs] = useState<{ id: string; name: string }[]>([]);
-  const [quickManualName, setQuickManualName] = useState('');
   const [showTeamPicker, setShowTeamPicker] = useState(false);
 
   // Selected items
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   // On-demand hydration: hanya unduh payload Base64 foto & tanda tangan saat teknisi membuka 1 laporan spesifik (hemat ~85% Supabase Egress)
   useEffect(() => {
-    if (!selectedReportId) return;
+    if (!selectedReportId || !identity) return;
     const target = reports.find(r => r.id === selectedReportId);
     if (!target) return;
     const needsPhotoHydration = target.photos.some(p => p.url.startsWith('/api/photos/'));
@@ -270,13 +327,13 @@ export const ExecutorHome: React.FC = () => {
     let cancelled = false;
     fetchWorkReport(selectedReportId)
       .then(full => {
-        if (!cancelled) {
+        if (!cancelled && identityRef.current === identity) {
           setReports(prev => prev.map(r => (r.id === full.id ? full : r)));
         }
       })
-      .catch(() => { /* abaikan saat offline */ });
+      .catch(err => { if (!cancelled && identityRef.current === identity) reportFailure('TECH_DETAIL_REFRESH',err,'Detail laporan belum dapat dimuat.'); });
     return () => { cancelled = true; };
-  }, [selectedReportId]);
+  }, [selectedReportId, identity]);
 
   const [selectedProjectDetailId, setSelectedProjectDetailId] = useState<string | null>(null);
   const [isViewingHistoryDetail, setIsViewingHistoryDetail] = useState(false);
@@ -284,9 +341,12 @@ export const ExecutorHome: React.FC = () => {
   const [gpsPermissionStatus, setGpsPermissionStatus] = useState<string>('unknown');
   const { confirmRequest, confirmAction, closeConfirm } = useConfirmAction();
 
+  const [pageDirection, setPageDirection] = useState<-1 | 0 | 1>(0);
+
   // Consistent atomic navigation stack & scroll reset across pages/subpages
   const navigateTo = useCallback((nextPage: TechPage, options?: { reset?: boolean }) => {
     setNavState(prev => {
+      setPageDirection(getExecutorPageDirection(prev.current, nextPage));
       if (options?.reset) {
         return { current: nextPage, history: [] };
       }
@@ -301,15 +361,19 @@ export const ExecutorHome: React.FC = () => {
   const goBack = useCallback((fallback: TechPage = 'home') => {
     setNavState(prev => {
       if (prev.history.length === 0) {
+        setPageDirection(getExecutorPageDirection(prev.current, fallback));
         return { current: fallback, history: [] };
       }
       const prevPage = prev.history[prev.history.length - 1];
+      setPageDirection(getExecutorPageDirection(prev.current, prevPage));
       return {
         current: prevPage,
         history: prev.history.slice(0, -1),
       };
     });
   }, []);
+
+  const pageMotionVariants = useMemo(() => createExecutorPageVariants(pageDirection), [pageDirection]);
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -333,7 +397,7 @@ export const ExecutorHome: React.FC = () => {
       showNotifications ||
       showCreateProject ||
       activeCameraAction ||
-      checkoutEvidence ||
+      checkoutHandoff ||
       viewingPhoto ||
       showChangePassword ||
       confirmRequest
@@ -357,7 +421,7 @@ export const ExecutorHome: React.FC = () => {
     showNotifications,
     showCreateProject,
     activeCameraAction,
-    checkoutEvidence,
+    checkoutHandoff,
     viewingPhoto,
     showChangePassword,
     confirmRequest,
@@ -373,16 +437,24 @@ export const ExecutorHome: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [toastMsg]);
 
-  const refreshQueueState = useCallback(async () => {
-    const [len, list] = await Promise.all([getQueueLength(), getPendingQueueSummary()]);
-    setPendingCount(len);
+  const refreshQueueState = useCallback(async (): Promise<number> => {
+    const owner = identityRef.current;
+    // Count only quarantined records demonstrably belonging to this account/company.
+    const list = await getDeadLetters().catch(() => []);
+    if (owner !== identityRef.current) return 0;
+    setPendingCount(list.length);
     setPendingItems(list);
+    return list.length;
   }, []);
 
   // GPS Permission Check
   useEffect(() => {
+    let cancelled = false;
+    let permission: PermissionStatus | null = null;
     if (navigator.permissions && navigator.permissions.query) {
       navigator.permissions.query({ name: 'geolocation' }).then(result => {
+        if (cancelled) return;
+        permission = result;
         setGpsPermissionStatus(result.state);
         if (result.state === 'prompt' && !sessionStorage.getItem('gps_prompted')) {
           setShowGpsPrompt(true);
@@ -395,109 +467,159 @@ export const ExecutorHome: React.FC = () => {
             trackLocation();
           }
         };
-      });
+      }).catch(() => { /* browser permissions API not available */ });
     }
-  }, []);
+    return () => { cancelled = true; if (permission) permission.onchange = null; };
+  }, [identity]);
 
   const lastLocationRef = useRef<{ latitude: number; longitude: number; timestamp: number } | null>(null);
 
   const trackLocation = useCallback(() => {
-    if (!navigator.geolocation) return;
+    if (!navigator.geolocation || !navigator.onLine || !identity) return;
     navigator.geolocation.getCurrentPosition(
       pos => {
-        if (pos.coords.accuracy === 0 || pos.coords.accuracy > 150) return;
-        const now = Date.now();
+        if (!navigator.onLine || identityRef.current !== identity) return;
+        const { latitude, longitude, accuracy } = pos.coords;
+        if (!isUsableLocation(latitude, longitude, accuracy) || accuracy > 150) return;
         if (lastLocationRef.current) {
-          const dist = calculateDistanceMeters(
-            { latitude: lastLocationRef.current.latitude, longitude: lastLocationRef.current.longitude },
-            { latitude: pos.coords.latitude, longitude: pos.coords.longitude }
-          );
+          const dist = calculateDistanceMeters(lastLocationRef.current, { latitude, longitude });
           if (dist > 50000) return;
         }
-        lastLocationRef.current = {
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-          timestamp: now,
-        };
-        postLocation({
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-        }).catch(err => {
-          if (err.status === 0) enqueueGps(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+        lastLocationRef.current = { latitude, longitude, timestamp: Date.now() };
+        // A historical GPS ping must never be replayed as a current position.
+        postLocation({ latitude, longitude, accuracy }).catch(err => {
+          if (isNetworkOfflineError(err) && navigator.onLine) setIsNetworkUnstable(true);
         });
       },
       err => console.warn('Background GPS error:', err),
       { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     );
-  }, []);
+  }, [identity]);
 
   useEffect(() => {
+    lastLocationRef.current = null;
     trackLocation();
     const interval = setInterval(trackLocation, 45 * 60 * 1000);
     return () => clearInterval(interval);
   }, [trackLocation]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<boolean> => {
+    const sequence = ++loadSequence.current;
+    const current = () => sequence === loadSequence.current && identityRef.current === identity;
+    const uid = user?.uid;
+    if (!uid || !user?.companyId || !identity) return false;
     setLoadError(null);
-    try {
-      const [r, p] = await Promise.all([fetchMyWorkReports(), fetchMyProjects()]);
-      setReports(r);
-      setProjects(p);
-    } catch (err) {
-      setLoadError(err instanceof ApiError ? err.message : 'Gagal memuat data. Periksa koneksi Anda.');
-    } finally {
+    setFreshness('loading');
+
+    if (!navigator.onLine) {
+      setIsOnline(false);
+      setFreshness('stale');
+      setLoadError('Offline. Jadwal terbaru belum dapat diperiksa.');
       setIsLoading(false);
+      return false;
     }
-  }, []);
+
+    try {
+      const bundle = await withNetworkTimeout(fetchMyTasksBundle(), 8000);
+      if (!current()) return false;
+      const scoped = scopeTechnicianData(bundle.reports, bundle.projects, uid);
+      setReports(scoped.reports);
+      setProjects(scoped.projects);
+      setIsNetworkUnstable(isConnectionSnapshotUnstable(readBrowserConnectionSnapshot()));
+      setLastSyncedAt(new Date().toISOString());
+      setFreshness('fresh');
+      attendanceNeedsRefresh.current = false;
+      saveTechnicianDataCache(uid, user.companyId, scoped.reports, scoped.projects);
+      return true;
+    } catch (err) {
+      if (!current()) return false;
+      const failure = taskSyncError('sync', err);
+      reportFailure('TASK_SYNC',err,'Sinkronisasi tugas gagal.');
+      if (isNetworkOfflineError(failure)) {
+        if (!navigator.onLine) setIsOnline(false);
+        else setIsNetworkUnstable(true);
+      }
+      // Keep the last known same-account view. Never replace a just-committed report with an old cache.
+      setFreshness('stale');
+      setLoadError(failure.message);
+      return false;
+    } finally {
+      if (current()) setIsLoading(false);
+    }
+  }, [identity, user?.uid]);
 
   useEffect(() => {
-    loadData();
-    refreshQueueState();
-    if (user?.companyId) {
-      supabase
-        .from('users')
-        .select('id, name, role')
-        .eq('company_id', user.companyId)
-        .eq('is_active', true)
-        .then(({ data }) => {
-          setCompanyTechs(
-            (data || [])
-              .filter((u: any) => u.role === 'TEKNISI_LAPANGAN')
-              .map((u: any) => ({ id: u.id, name: u.name }))
-          );
-        });
+    // Render only this identity's last-known data, never another account's state.
+    setReports([]);
+    setProjects([]);
+    setLastSyncedAt(null);
+    setSelectedReportId(null);
+    setSelectedProjectDetailId(null);
+    setPendingCount(0);
+    setPendingItems([]);
+    setIsLoading(true);
+    if (user?.uid) {
+      const cached = loadTechnicianDataCache(user.uid, user.companyId);
+      if (cached) {
+        const scoped = scopeTechnicianData(cached.reports, cached.projects, user.uid);
+        setReports(scoped.reports);
+        setProjects(scoped.projects);
+        setLastSyncedAt(cached.savedAt);
+        setIsLoading(false);
+      }
     }
-  }, [loadData, refreshQueueState, user?.companyId]);
+    void loadData();
+    void refreshQueueState();
+    return () => { loadSequence.current++; };
+  }, [loadData, refreshQueueState, identity]);
 
-  const attemptSync = useCallback(async () => {
-    const count = await getQueueLength();
-    if (count === 0) {
-      await loadData();
-      showToast('Data jadwal & laporan sudah tersinkron terbaru.');
+  const attemptSync = useCallback(async (opts?: { silentOnUnstable?: boolean }) => {
+    if (!navigator.onLine) {
+      setIsOnline(false);
+      if (!opts?.silentOnUnstable) showToast('Offline. Muat ulang saat internet tersedia; kehadiran tidak dikirim offline.');
       return;
     }
+
     setIsSyncing(true);
-    const { synced } = await syncQueue(remaining => setPendingCount(remaining));
-    setIsSyncing(false);
-    await refreshQueueState();
-    if (synced > 0) {
-      await loadData();
-      showToast(`${synced} data antrean berhasil disinkronkan.`);
+    try {
+      const count = await refreshQueueState();
+      const refreshed = await loadData();
+      if (!opts?.silentOnUnstable) {
+        showToast(count > 0
+          ? `${refreshed ? 'Jadwal terbaru dimuat.' : 'Jadwal belum dimuat ulang.'} ${count} antrean lama perlu ditangani bersama Admin, tidak dikirim otomatis.`
+          : refreshed ? 'Jadwal dan laporan terbaru dimuat.' : 'Gagal memuat data terbaru. Menampilkan data terakhir jika tersedia.');
+      }
+    } finally {
+      setIsSyncing(false);
     }
   }, [loadData, refreshQueueState, showToast]);
 
   useEffect(() => {
+    const updateConnectionQuality = () => {
+      setIsNetworkUnstable(isConnectionSnapshotUnstable(readBrowserConnectionSnapshot()));
+    };
     const onOnline = () => {
       setIsOnline(true);
-      attemptSync();
+      updateConnectionQuality();
+      attemptSync({ silentOnUnstable: true });
     };
-    const onOffline = () => setIsOnline(false);
+    const onOffline = () => { setIsOnline(false); setFreshness('stale'); };
+
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+
+    const nav = navigator as Navigator & {
+      connection?: EventTarget;
+      mozConnection?: EventTarget;
+      webkitConnection?: EventTarget;
+    };
+    const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+    conn?.addEventListener?.('change', updateConnectionQuality);
+
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      conn?.removeEventListener?.('change', updateConnectionQuality);
     };
   }, [attemptSync]);
 
@@ -519,105 +641,64 @@ export const ExecutorHome: React.FC = () => {
     return () => clearInterval(interval);
   }, [ongoingJob?.checkInAt]);
 
+  const activeTaskReport = resolveSelectedTask(reports, selectedReportId);
+  // Background refresh or task navigation can invalidate the handoff; never carry a PIC
+  // signature or rating over to a different task or to an obsolete/non-working report.
+  useEffect(() => {
+    if (!checkoutHandoff || checkoutCommitLock.current) return;
+    if (page === 'worksheet' && activeTaskReport?.id === checkoutHandoff.report.id &&
+        activeTaskReport.status === 'WORKING') return;
+    pendingCheckoutRef.current = null;
+    setCheckoutHandoff(null);
+    setActiveCameraAction(null);
+    setActionError('Status tugas telah berubah. Periksa kembali daftar tugas.');
+  }, [checkoutHandoff, page, activeTaskReport?.id, activeTaskReport?.status]);
+
+
   if (!user) return null;
 
-  const activeQueueJobs = reports.filter(r => r.status === 'WORKING' || r.status === 'READY' || r.status === 'DRAFT');
-  const readyJob = reports.find(r => r.status === 'READY' || r.status === 'DRAFT');
+  const activeQueueJobs = reports.filter(r => r.status === 'WORKING' || r.status === 'READY');
   const completedJobs = reports.filter(r => ['COMPLETED', 'FLAGGED', 'REVIEWED'].includes(r.status));
 
-  const activeTaskReport: WorkReport | undefined =
-    reports.find(r => r.id === selectedReportId) ||
-    ongoingJob ||
-    readyJob ||
-    activeQueueJobs[0] ||
-    completedJobs[0];
+  // Prioritise an ongoing job, then today's scheduled tasks. Archived work remains in the task list.
+  const projectsById = new Map(projects.map(project => [project.id, project]));
+  const homeDate = (job: WorkReport) => fieldTaskDate(job, projectsById.get(job.projectId));
+  const { primary: homePrimaryTask, upcoming: upcomingHomeJobs } = selectHomeSchedule(activeQueueJobs, homeDate);
 
-  // Primary card for Beranda (prefers active WORKING/READY job)
-  const homePrimaryTask: WorkReport | undefined = ongoingJob || readyJob || activeQueueJobs[0];
-  const upcomingHomeJobs = activeQueueJobs.filter(job => job.id !== homePrimaryTask?.id);
-
-  // Classify projects into Kemarin / Hari Ini / Besok / Lainnya for Menu Tugas
-  const categorizedProjects = useMemo(() => {
-    const ref = new Date();
-    const map: Record<DayBucket | 'all', Array<{ project: Project; report?: WorkReport }>> = {
-      yesterday: [],
-      today: [],
-      tomorrow: [],
-      other: [],
-      all: [],
-    };
-    projects.forEach(proj => {
-      const rep = reports.find(r => r.projectId === proj.id);
-      const item = { project: proj, report: rep };
-      map.all.push(item);
-
-      // Active WORKING jobs always show up under Hari Ini so they are never hidden
-      if (rep?.status === 'WORKING') {
-        map.today.push(item);
-        return;
-      }
-
-      const bucket = getDayBucket(proj.workDate || rep?.createdAt || proj.createdAt, ref);
-      map[bucket].push(item);
-    });
-    return map;
-  }, [projects, reports]);
-
-  const hasOutsideThreeDayTasks = categorizedProjects.other.length > 0;
+  const categorizedProjects = useMemo(() => groupAssignedReportTasks(reports, projects), [projects, reports]);
 
   // Filtered Projects for "Tugas" tab
   const filteredDayTasks = useMemo(() => {
     const source =
-      taskDayTab === 'all'
-        ? categorizedProjects.all
-        : taskDayTab === 'today'
-        ? categorizedProjects.today.length > 0
-          ? categorizedProjects.today
-          : categorizedProjects.all.filter(x => x.report?.status === 'READY' || x.report?.status === 'DRAFT')
-        : categorizedProjects[taskDayTab];
+      selectDayItems(categorizedProjects, taskDayTab, taskDateFilter, ({ project, report }) => fieldTaskDate(report, project));
 
     const q = searchQuery.trim().toLowerCase();
     if (!q) return source;
     return source.filter(({ project, report }) => {
-      const wo = formatWoCode(report?.id || project.id).toLowerCase();
       return (
         project.projectName.toLowerCase().includes(q) ||
         (project.clientName && project.clientName.toLowerCase().includes(q)) ||
         project.address.toLowerCase().includes(q) ||
-        wo.includes(q)
+        matchesTaskReference(report?.id || project.id, q)
       );
     });
-  }, [categorizedProjects, taskDayTab, searchQuery]);
+  }, [categorizedProjects, taskDayTab, taskDateFilter, searchQuery]);
 
-  // Filtered History with Search + Date Range + Category Pills
-  const filteredHistoryJobs = useMemo(() => {
-    return completedJobs.filter(rep => {
-      if (historyCategory === 'AR' && !isTermiteService(rep.serviceType)) return false;
-      if (historyCategory === 'PCO' && isTermiteService(rep.serviceType)) return false;
-
-      const q = historySearch.trim().toLowerCase();
-      if (q) {
-        const wo = formatWoCode(rep.id).toLowerCase();
-        const match =
-          rep.projectName.toLowerCase().includes(q) ||
-          (rep.clientName || '').toLowerCase().includes(q) ||
-          rep.projectAddress.toLowerCase().includes(q) ||
-          wo.includes(q);
-        if (!match) return false;
+  // Recent completed reports categorized by date for Beranda quick tracking
+  const recentHistoryGroups = useMemo(() => {
+    const groups = groupHistoryReportsByDate(completedJobs);
+    const preview: typeof groups = [];
+    let count = 0;
+    for (const g of groups) {
+      if (count >= 3) break;
+      const take = g.reports.slice(0, 3 - count);
+      if (take.length > 0) {
+        preview.push({ ...g, reports: take, count: g.count });
+        count += take.length;
       }
-
-      const repDate = new Date(rep.checkOutAt || rep.createdAt);
-      if (dateFrom) {
-        const from = new Date(`${dateFrom}T00:00:00`);
-        if (repDate < from) return false;
-      }
-      if (dateTo) {
-        const to = new Date(`${dateTo}T23:59:59`);
-        if (repDate > to) return false;
-      }
-      return true;
-    });
-  }, [completedJobs, historyCategory, historySearch, dateFrom, dateTo]);
+    }
+    return preview;
+  }, [completedJobs]);
 
   // Monthly Performance Metrics (clean & privacy-safe)
   const monthlyStats = useMemo(() => {
@@ -627,16 +708,8 @@ export const ExecutorHome: React.FC = () => {
       return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
     });
     const doneCount = thisMonth.filter(r => ['COMPLETED', 'REVIEWED', 'FLAGGED'].includes(r.status)).length;
-    const totalCount = thisMonth.length || completedJobs.length;
-    const syncRate =
-      totalCount > 0
-        ? Math.min(100, Math.round(((totalCount - Math.min(pendingCount, totalCount)) / totalCount) * 100))
-        : 100;
-    return {
-      monthlyTasks: doneCount || completedJobs.length,
-      syncRate,
-    };
-  }, [reports, completedJobs.length, pendingCount]);
+    return { monthlyTasks: doneCount, totalCompleted: completedJobs.length };
+  }, [reports, completedJobs.length]);
 
   // Interactive Notifications
   const notificationItems: TechNotificationItem[] = useMemo(() => {
@@ -645,8 +718,8 @@ export const ExecutorHome: React.FC = () => {
       list.push({
         id: 'notif-offline-queue',
         category: 'system',
-        title: `${pendingCount} data menunggu sinkronisasi`,
-        subtitle: isOnline ? 'Ketuk untuk kirim ulang sekarang' : 'Tersimpan aman hingga sinyal kembali',
+        title: `${pendingCount} antrean lama perlu ditangani`,
+        subtitle: 'Tidak dikirim ulang otomatis. Koordinasikan dengan Admin.',
         timeLabel: 'Antrean',
         unread: true,
         onPress: () => {
@@ -660,7 +733,7 @@ export const ExecutorHome: React.FC = () => {
         id: `notif-task-${job.id}`,
         category: 'task',
         title: job.status === 'WORKING' ? `Lanjutkan: ${job.projectName}` : `Tugas baru: ${job.projectName}`,
-        subtitle: `${job.clientName || 'Pelanggan'} · ${formatTimeWib(job.scheduledStartTime)}`,
+        subtitle: `${job.clientName || 'Pelanggan'} · ${formatShortDateId(homeDate(job))} · ${formatTimeWib(job.scheduledStartTime)}`,
         timeLabel: job.status === 'WORKING' ? 'Aktif' : 'Hari ini',
         unread: true,
         onPress: () => {
@@ -692,50 +765,11 @@ export const ExecutorHome: React.FC = () => {
   const unreadNotifCount = notificationItems.filter(n => n.unread).length;
 
   // Handlers
-  const applyTeamMembersUpdate = async (repId: string, next: TeamMemberEntry[]) => {
-    setReports(prev => prev.map(r => (r.id === repId ? { ...r, teamMembers: next } : r)));
-    try {
-      await updateWorkReportTeam(repId, next);
-    } catch {
-      // ignore if offline
-    }
-  };
-
-  const handleToggleQuickTeamMember = async (rep: WorkReport, member: TeamMemberEntry) => {
-    const current =
-      rep.teamMembers && rep.teamMembers.length > 0
-        ? rep.teamMembers
-        : [{ id: user.uid, name: user.name, role: 'Ketua Tim', isManual: false }];
-    const exists = current.some(
-      m => (member.id && m.id === member.id) || m.name.toLowerCase() === member.name.toLowerCase()
-    );
-    if (exists) {
-      const next = current.filter(
-        m => !((member.id && m.id === member.id) || m.name.toLowerCase() === member.name.toLowerCase())
-      );
-      confirmAction({
-        tone: 'warning',
-        title: 'Keluarkan Anggota Tim?',
-        description: 'Anggota ini akan dihapus dari daftar tim pelaksana pada Work Order ini.',
-        details: [
-          { label: 'Anggota', value: member.name },
-          { label: 'Nomor WO', value: formatWoCode(rep.id) },
-        ],
-        confirmLabel: 'Ya, Keluarkan',
-        cancelLabel: 'Batal',
-        onConfirm: () => applyTeamMembersUpdate(rep.id, next),
-      });
-      return;
-    }
-    const next = [...current, member];
-    await applyTeamMembersUpdate(rep.id, next);
-  };
-
   const handleCreateProjectSubmit = async (data: CreateProjectInput) => {
     await createProject(data);
     setShowCreateProject(false);
-    await loadData();
-    showToast('Lokasi tugas baru berhasil ditambahkan.');
+    const refreshed = await loadData();
+    showToast(refreshed ? 'Lokasi tugas baru berhasil ditambahkan.' : 'Lokasi tugas tersimpan. Daftar terbaru belum dapat dimuat.');
   };
 
   const handleCaptureComplete = async (capturedData: {
@@ -744,139 +778,160 @@ export const ExecutorHome: React.FC = () => {
     longitude: number;
     accuracy: number;
   }) => {
-    if (!activeCameraAction) return;
+    if (identityRef.current !== identity || !identity || !activeCameraAction) throw new Error('Tugas tidak tersedia. Buka kembali tugas.');
     const { type, report, photoTag } = activeCameraAction;
     setActionError(null);
-    const evidence = {
-      photoBlob: capturedData.photoBlob,
-      latitude: capturedData.latitude,
-      longitude: capturedData.longitude,
-      accuracy: capturedData.accuracy,
+    if (!navigator.onLine) throw new Error('Internet wajib untuk menyimpan bukti GPS dan foto. Sambungkan internet lalu ambil ulang.');
+    if (attendanceNeedsRefresh.current) throw new Error('Hasil sebelumnya belum terkonfirmasi. Tutup kamera lalu muat ulang tugas.');
+    requireUsableLocation(capturedData);
+
+    const evidence: EvidencePayload = {
+      ...capturedData,
+      capturedAt: new Date().toISOString(),
       photoTag,
     };
-
     try {
       if (type === 'CHECK_IN') {
         const updated = await checkIn(report.id, evidence);
+        const refreshed = await loadData();
+        if (identityRef.current !== identity) return;
+        if (!refreshed) setReports(prev => prev.map(r => r.id === updated.id ? updated : r));
         setActiveCameraAction(null);
-        await loadData();
         setSelectedReportId(updated.id);
+        setSelectedProjectDetailId(updated.projectId);
         navigateTo('worksheet', { reset: true });
-        showToast(
-          `Check-in tercatat (${updated.checkInDistance != null ? formatDistance(updated.checkInDistance) : 'GPS aktif'}).`
-        );
+        showToast(attendanceSavedMessage(type, refreshed,
+          updated.checkInValid !== true || resolveAttendanceAnchor(updated).provisional));
       } else if (type === 'PROGRESS') {
         const updated = await addProgressPhoto(report.id, evidence);
+        const refreshed = await loadData();
+        if (identityRef.current !== identity) return;
+        if (!refreshed) setReports(prev => prev.map(r => r.id === updated.id ? updated : r));
         setActiveCameraAction(null);
-        await loadData();
-        showToast(`Foto tersimpan (${updated.photos.length}/6 foto).`);
+        showToast(attendanceSavedMessage(type, refreshed, false));
       } else {
-        setCheckoutEvidence({ report, evidence });
-        setActiveCameraAction(null);
-      }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 0) {
-        const queueAction: QueuedAction =
-          type === 'CHECK_IN' ? 'CHECK_IN' : type === 'PROGRESS' ? 'PROGRESS' : 'CHECK_OUT';
-        await enqueue(queueAction, report.id, evidence);
-        await refreshQueueState();
-        setActiveCameraAction(null);
-        if (type === 'CHECK_IN') navigateTo('worksheet', { reset: true });
-        if (type === 'CHECK_OUT') {
+        // Checkout is the last capture; the PIC form must be complete and bound to this task.
+        if (checkoutCommitLock.current) return;
+        if (!matchesPendingCheckout(pendingCheckoutRef.current, identityRef.current, report.id)) {
+          throw new Error('Data pengesahan tidak tersedia. Kembali ke lembar kerja.');
+        }
+        const fullEvidence = buildCheckoutEvidence(pendingCheckoutRef.current, identity, report.id, evidence);
+        const lock = Symbol('checkout');
+        checkoutCommitLock.current = lock;
+        try {
+          const completed = await checkOut(report.id, fullEvidence);
+          if (identityRef.current !== identity) return;
+          pendingCheckoutRef.current = null;
+          setCheckoutHandoff(null);
+          setActiveCameraAction(null);
+          try { localStorage.removeItem(technicianDraftKey(user.uid, user.companyId, report.id)); } catch { /* storage unavailable */ }
+          // The mutation has committed; leave the worksheet before refreshing so it cannot
+          // be submitted again and a later list-fetch failure never looks like a failed check-out.
+          setReports(prev => prev.map(r => r.id === completed.id ? completed : r));
+          setSelectedReportId(completed.id);
           setIsViewingHistoryDetail(false);
           navigateTo('completion', { reset: true });
+          let refreshed = false;
+          try { refreshed = await loadData(); } catch { /* acknowledged data already rendered */ }
+          if (identityRef.current !== identity) return;
+          showToast(attendanceSavedMessage(type, refreshed, completed.status === 'FLAGGED'));
+        } finally {
+          if (checkoutCommitLock.current === lock) checkoutCommitLock.current = null;
         }
-        showToast('Disimpan di antrean offline. Otomatis terkirim saat online.');
-      } else {
-        const msg = err instanceof Error ? err.message : 'Gagal menyimpan foto. Coba lagi.';
-        setActionError(msg);
-        throw new Error(msg);
       }
+    } catch (err) {
+      if (err instanceof AttendanceStateUnknownError || isNetworkOfflineError(err)) {
+        if (identityRef.current !== identity) return;
+        reportFailure('ATTENDANCE_RECONCILE',err,'Presensi belum dapat dipastikan.');
+        attendanceNeedsRefresh.current = true;
+        setFreshness('stale');
+        setActiveCameraAction(null);
+        if (type === 'CHECK_OUT') {
+          pendingCheckoutRef.current = null;
+          setCheckoutHandoff(null);
+        }
+        if (type !== 'PROGRESS') navigateTo('jobs', { reset: true });
+        setActionError(err instanceof AttendanceStateUnknownError
+          ? err.message
+          : 'Koneksi terputus. Bukti belum dapat dipastikan tersimpan. Muat ulang status tugas sebelum mengambil bukti baru.');
+        await loadData();
+        return;
+      }
+      throw new Error(reportFailure('FIELD_CAPTURE_' + type,err,'Foto belum dapat disimpan. Periksa koneksi dan coba lagi.').message);
     }
   };
 
   const handleSaveTreatmentFromWorksheet = async (input: TreatmentInput) => {
-    if (!activeTaskReport) return;
+    if (!activeTaskReport) throw new Error('Tugas tidak tersedia.');
+    if (!navigator.onLine) throw new Error('Internet wajib untuk mengirim laporan. Draf lembar kerja tetap lokal dan belum terkirim.');
     try {
       const updated = await submitTreatment(activeTaskReport.id, input);
-      await loadData();
-      setSelectedReportId(updated.id);
-    } catch (err: any) {
-      if (err?.status === 0) {
-        await enqueueTreatment(activeTaskReport.id, input);
-        await refreshQueueState();
-        showToast('Treatment disimpan di antrean offline.');
+      const refreshed = await loadData();
+      if (identityRef.current !== identity) return;
+      if (!refreshed) {
+        setReports(prev => prev.map(r => r.id === updated.id ? updated : r));
+        showToast('Data laporan tersimpan. Daftar terbaru belum dapat dimuat.');
       }
+      setSelectedReportId(updated.id);
+    } catch (err) {
+      if (isNetworkOfflineError(err)) {
+        throw new Error('Koneksi terputus. Laporan belum dapat dipastikan terkirim; periksa status sebelum mencoba lagi.');
+      }
+      throw err;
     }
   };
 
   const handleProceedToClientSign = (prefill: WorksheetClientPrefill) => {
-    if (!activeTaskReport) return;
-    setClientPrefill(prefill);
+    if (identityRef.current !== identity || checkoutHandoff || activeCameraAction || checkoutCommitLock.current) return;
+    if (!activeTaskReport || activeTaskReport.status !== 'WORKING') {
+      setActionError('Status tugas telah berubah. Periksa kembali daftar tugas.');
+      return;
+    }
+    if (attendanceNeedsRefresh.current) {
+      setActionError('Hasil presensi sebelumnya belum terkonfirmasi. Muat ulang tugas sebelum melanjutkan.');
+      return;
+    }
+    if (!navigator.onLine) {
+      setActionError('Sambungkan internet untuk melanjutkan pengesahan laporan.');
+      return;
+    }
+    pendingCheckoutRef.current = null;
+    setActionError(null);
+    setGuideMode('idle');
+    setCheckoutHandoff({ stage: 'PIC', report: activeTaskReport, prefill });
+  };
+
+  const handleCustomerReviewSubmit = async (review: CheckoutReviewData) => {
+    if (identityRef.current !== identity || checkoutHandoff?.stage !== 'PIC' ||
+        activeTaskReport?.id !== checkoutHandoff.report.id || activeTaskReport.status !== 'WORKING') {
+      throw new Error('Tugas telah berubah. Buka kembali lembar kerja.');
+    }
+    if (attendanceNeedsRefresh.current) throw new Error('Muat ulang tugas sebelum menyelesaikan laporan.');
+    if (!navigator.onLine) throw new Error('Sambungkan internet untuk melanjutkan.');
+    const { report, prefill } = checkoutHandoff;
+    pendingCheckoutRef.current = prepareCheckout({ identity, reportId: report.id, prefill, review });
+    // Unmount the PIC modal immediately. No review is displayed while the technician captures.
+    setCheckoutHandoff({ stage: 'CHECKOUT', report });
+  };
+
+  const handleOpenCheckoutCamera = () => {
+    if (checkoutHandoff?.stage !== 'CHECKOUT' || checkoutCommitLock.current || activeCameraAction || !navigator.onLine) return;
+    const { report } = checkoutHandoff;
+    if (!matchesPendingCheckout(pendingCheckoutRef.current, identity, report.id) ||
+        activeTaskReport?.id !== report.id || activeTaskReport.status !== 'WORKING' || attendanceNeedsRefresh.current) {
+      pendingCheckoutRef.current = null;
+      setCheckoutHandoff(null);
+      setActionError('Status tugas telah berubah. Muat ulang tugas sebelum melanjutkan.');
+      return;
+    }
     setActiveCameraAction({ type: 'CHECK_OUT', report: activeTaskReport });
   };
 
-  const handleCustomerReviewSubmit = async (reviewData: {
-    customerName: string;
-    customerPhone: string;
-    customerFeedback: string;
-    customerSignature: string;
-  }) => {
-    if (!checkoutEvidence) return;
-    const { report, evidence } = checkoutEvidence;
-    setCheckoutEvidence(null);
-    setClientPrefill(null);
-    setActionError(null);
-
-    const fullEvidence = { ...evidence, ...reviewData };
-    try {
-      const completed = await checkOut(report.id, fullEvidence);
-      try {
-        localStorage.removeItem(`fw_tech_draft_${report.id}`);
-      } catch {
-        // ignore
-      }
-      await loadData();
-      setSelectedReportId(completed.id);
-      setIsViewingHistoryDetail(false);
-      navigateTo('completion', { reset: true });
-      showToast('Pekerjaan selesai & Berita Acara siap dikirim.');
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 0) {
-        await enqueue('CHECK_OUT', report.id, fullEvidence);
-        await refreshQueueState();
-        setIsViewingHistoryDetail(false);
-        navigateTo('completion', { reset: true });
-        showToast('Disimpan di antrean offline.');
-      } else {
-        setActionError(err instanceof ApiError ? err.message : 'Gagal menyelesaikan pekerjaan.');
-      }
-    }
-  };
-
-  const handleClearCache = async () => {
-    const cleared = await clearSafeTechnicianCache();
-    setCacheNotice(
-      cleared > 0
-        ? `${cleared} cache sementara berhasil dibersihkan.`
-        : 'Cache sudah bersih. Antrean offline aktif tetap aman.'
-    );
-    setTimeout(() => setCacheNotice(null), 3500);
-  };
-
-  const handleRequestClearCache = () => {
-    confirmAction({
-      tone: 'danger',
-      title: 'Bersihkan Cache Foto?',
-      description:
-        'Cache sementara foto di perangkat ini akan dihapus untuk menghemat penyimpanan. Antrean offline yang belum terkirim tetap aman.',
-      details: [
-        { label: 'Antrean Offline', value: pendingCount > 0 ? `${pendingCount} data aman` : 'Tidak ada antrean' },
-      ],
-      confirmLabel: 'Ya, Bersihkan',
-      cancelLabel: 'Batal',
-      onConfirm: handleClearCache,
-    });
+  const handleReturnToWorksheet = () => {
+    if (checkoutCommitLock.current) return;
+    pendingCheckoutRef.current = null;
+    setCheckoutHandoff(null);
+    setActiveCameraAction(null);
   };
 
   const handleRequestSync = () => {
@@ -884,16 +939,16 @@ export const ExecutorHome: React.FC = () => {
     if (pendingCount > 0) {
       confirmAction({
         tone: 'warning',
-        title: 'Kirim Antrean Offline?',
+        title: 'Muat Ulang Jadwal?',
         description:
-          'Data pekerjaan dan foto yang tertunda di perangkat akan dikirim ke server sekarang.',
+          'Antrean lama tidak dikirim otomatis untuk mencegah data ganda. Koordinasikan penanganannya dengan Admin.',
         details: [
           { label: 'Data Tertunda', value: `${pendingCount} antrean` },
           { label: 'Koneksi', value: isOnline ? 'Online' : 'Offline' },
         ],
-        confirmLabel: 'Ya, Sinkronkan',
+        confirmLabel: 'Ya, Muat Ulang',
         cancelLabel: 'Nanti Saja',
-        onConfirm: attemptSync,
+        onConfirm: () => attemptSync(),
       });
       return;
     }
@@ -902,9 +957,9 @@ export const ExecutorHome: React.FC = () => {
       title: 'Sinkronkan Data Lapangan?',
       description: 'Memuat ulang jadwal tugas dan status laporan terbaru dari server.',
       details: [{ label: 'Status Koneksi', value: isOnline ? 'Online' : 'Offline' }],
-      confirmLabel: 'Ya, Sinkronkan',
+      confirmLabel: 'Ya, Muat Ulang',
       cancelLabel: 'Batal',
-      onConfirm: attemptSync,
+      onConfirm: () => attemptSync(),
     });
   };
 
@@ -914,13 +969,13 @@ export const ExecutorHome: React.FC = () => {
       title: 'Keluar dari Akun Teknisi?',
       description:
         pendingCount > 0
-          ? `Masih ada ${pendingCount} data antrean offline yang belum terkirim. Anda dapat keluar sekarang, namun disarankan sinkronkan data terlebih dahulu.`
+          ? `Masih ada ${pendingCount} data antrean offline yang belum terkirim. Anda dapat keluar sekarang, namun antrean lama tidak dikirim otomatis; koordinasikan dengan Admin.`
           : 'Sesi Anda pada perangkat ini akan diakhiri dan diarahkan kembali ke halaman masuk.',
       details: [
         { label: 'Akun Teknisi', value: user.name },
         {
           label: 'Antrean Offline',
-          value: pendingCount > 0 ? `${pendingCount} belum terkirim` : 'Semua tersinkron',
+          value: pendingCount > 0 ? `${pendingCount} belum terkirim` : 'Tidak ada antrean akun yang terdeteksi',
         },
       ],
       confirmLabel: 'Ya, Keluar',
@@ -930,19 +985,37 @@ export const ExecutorHome: React.FC = () => {
   };
 
   const handleRequestCheckInCamera = (report: WorkReport) => {
+    if (report.status !== 'READY') {
+      setActionError('Check-in hanya tersedia untuk tugas siap dikerjakan.');
+      return;
+    }
+    if (attendanceNeedsRefresh.current) {
+      setActionError('Hasil presensi sebelumnya belum terkonfirmasi. Muat ulang tugas sebelum melanjutkan.');
+      return;
+    }
+    if (!navigator.onLine) {
+      setActionError('Internet wajib untuk check-in. Sambungkan internet lalu coba lagi.');
+      return;
+    }
+    const anchor = resolveAttendanceAnchor(report);
     confirmAction({
       tone: 'primary',
       title: 'Mulai Check-in & Buka Kamera?',
       description:
-        'Kamera dan validasi posisi GPS akan dibuka untuk mencatat waktu kehadiran Anda di lokasi kerja.',
+        anchor.provisional
+          ? 'Pin proyek belum ditetapkan. GPS check-in pertama menjadi pin sementara untuk laporan ini saja. Wajib tinjauan Admin.'
+          : 'Kamera dan GPS akan mencatat kehadiran. Di luar radius tetap boleh bekerja, tetapi wajib tinjauan Admin.',
       details: [
-        { label: 'Nomor WO', value: formatWoCode(report.id) },
+        { label: 'Nomor Tugas', value: formatTaskDisplayCode(report.id) },
         { label: 'Lokasi', value: report.projectName },
         { label: 'Radius GPS', value: `${report.projectRadius || 100} meter` },
       ],
       confirmLabel: 'Ya, Buka Kamera',
       cancelLabel: 'Batal',
-      onConfirm: () => setActiveCameraAction({ type: 'CHECK_IN', report }),
+      onConfirm: () => {
+        if (!navigator.onLine) throw new Error('Koneksi terputus. Internet wajib untuk check-in.');
+        setActiveCameraAction({ type: 'CHECK_IN', report });
+      },
     });
   };
 
@@ -950,15 +1023,27 @@ export const ExecutorHome: React.FC = () => {
     setGuideMode('prompt');
   };
 
-  const handleStartSpotlightTour = () => {
-    if (page !== 'home') {
-      navigateTo('home', { reset: true });
+  const handleStartSpotlightTour = (topic?: string) => {
+    const mainTabs = ['home', 'jobs', 'history', 'profile'] as const;
+    const isContextual = page === 'worksheet' || page === 'completion';
+    let targetPage: TechPage = page;
+
+    if (!isContextual) {
+      if (topic && mainTabs.includes(topic as (typeof mainTabs)[number])) {
+        targetPage = topic as TechPage;
+      } else {
+        targetPage = 'home';
+      }
+    }
+
+    const willNavigate = page !== targetPage;
+    if (willNavigate) {
+      navigateTo(targetPage, { reset: true });
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-    // Small tick lets Beranda mount if triggered from Profil before measuring target rects
     window.setTimeout(() => {
       setGuideMode('tour');
-    }, page !== 'home' ? 120 : 20);
+    }, willNavigate ? 120 : 20);
   };
 
   const markGuideDone = () => {
@@ -978,8 +1063,11 @@ export const ExecutorHome: React.FC = () => {
   const handleCompleteGuide = () => {
     markGuideDone();
     setGuideMode('idle');
+    if (!['worksheet', 'completion'].includes(page)) {
+      navigateTo('home', { reset: true });
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    showToast('Panduan selesai! Buka lagi kapan saja di ikon ? atau Profil.');
+    showToast('Panduan selesai! Buka lagi kapan saja lewat tombol ? atau menu Profil.');
   };
 
   const initials = getInitials(user.name);
@@ -993,7 +1081,7 @@ export const ExecutorHome: React.FC = () => {
   const isAnyModalOpen = Boolean(
     isWorkflowSubpage ||
       activeCameraAction ||
-      checkoutEvidence ||
+      checkoutHandoff ||
       showCreateProject ||
       viewingPhoto ||
       showChangePassword ||
@@ -1001,53 +1089,113 @@ export const ExecutorHome: React.FC = () => {
       (showGpsPrompt && gpsPermissionStatus !== 'granted')
   );
 
-  // Reusable Frosted GuciMas Field Lite Top Header
+  const syncStatus = resolveFieldSyncStatus({
+    isOnline,
+    isSyncing,
+    isNetworkUnstable,
+    pendingCount,
+    lastSyncedAt,
+    freshness,
+  });
+
+  // Reusable Frosted Fieldwork Top Header + Sync Status Bar
   const renderLiteHeader = () => (
-    <header
-      className="sticky top-0 z-30 px-4 h-14 flex items-center justify-between gap-2 backdrop-blur-md shrink-0"
-      style={{
-        background: 'color-mix(in srgb, var(--tl-surface) 92%, transparent)',
-        boxShadow: 'var(--tl-shadow-head)',
-      }}
-    >
-      <GuciMasBrandLockup />
+    <div className="sticky top-0 z-30 shrink-0">
+      <header
+        className="px-4 h-14 flex items-center justify-between gap-2 backdrop-blur-md"
+        style={{
+          background: 'color-mix(in srgb, var(--tl-surface) 92%, transparent)',
+          boxShadow: 'var(--tl-shadow-head)',
+        }}
+      >
+        <FieldworkBrandLockup />
 
-      <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={handleOpenGuidePrompt}
-          aria-label="Buka Panduan Aplikasi"
-          title="Panduan Singkat"
-          className="w-8 h-8 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
-        >
-          <HelpCircle size={15} />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="open-guide-btn"
+            onClick={handleOpenGuidePrompt}
+            aria-label="Buka Panduan Aplikasi"
+            title="Panduan Aplikasi"
+            className="w-8 h-8 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+          >
+            <HelpCircle size={15} />
+          </button>
 
-        <button
-          type="button"
-          data-tour="header-status"
-          onClick={() => (pendingCount > 0 ? handleRequestSync() : setShowNotifications(true))}
-          aria-label="Status Koneksi dan Sinkronisasi"
-          className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[11px] font-semibold text-[var(--tl-text)] cursor-pointer"
-        >
-          <span
-            className={`w-2 h-2 rounded-full ${
-              !isOnline ? 'bg-rose-500' : pendingCount > 0 ? 'bg-amber-500' : 'bg-emerald-500'
+          <button
+            type="button"
+            data-tour="header-status"
+            data-testid="header-sync-status"
+            data-sync-state={syncStatus.state}
+            onClick={() =>
+              syncStatus.state === 'unstable' || pendingCount > 0
+                ? attemptSync()
+                : setShowNotifications(true)
+            }
+            aria-label={`Status Sinkronisasi: ${syncStatus.label}`}
+            title={syncStatus.detail}
+            className={`inline-flex items-center gap-1.5 min-h-[32px] px-2.5 rounded-full border text-[11.5px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+              syncStatus.state === 'offline'
+                ? 'bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-300'
+                : syncStatus.state === 'unstable'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300'
+                  : syncStatus.state === 'syncing'
+                    ? 'bg-sky-500/12 border-sky-500/35 text-sky-700 dark:text-sky-300'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-300'
             }`}
-          />
-          <span>{!isOnline ? 'Offline' : pendingCount > 0 ? `${pendingCount} Antrean` : 'Online'}</span>
-        </button>
+          >
+            {syncStatus.state === 'syncing' ? (
+              <RefreshCw size={12} className="animate-spin shrink-0" />
+            ) : (
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  syncStatus.state === 'offline'
+                    ? 'bg-rose-500'
+                    : syncStatus.state === 'unstable'
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                }`}
+              />
+            )}
+            <span>{syncStatus.label}</span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => navigateTo('profile', { reset: true })}
-          aria-label="Buka Profil Teknisi"
-          className="w-8 h-8 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[11px] font-bold flex items-center justify-center shadow-xs active:scale-95 transition-transform cursor-pointer"
+          <button
+            type="button"
+            onClick={() => navigateTo('profile', { reset: true })}
+            aria-label="Buka Profil Teknisi"
+            className="w-8 h-8 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[11px] font-bold flex items-center justify-center shadow-xs active:scale-95 transition-transform cursor-pointer"
+          >
+            {initials}
+          </button>
+        </div>
+      </header>
+
+      {(syncStatus.state === 'unstable' || syncStatus.state === 'offline') && (
+        <div
+          data-testid="header-sync-bar"
+          className={`px-4 py-2 border-b flex items-center justify-between gap-2.5 text-[11.5px] ${
+            syncStatus.state === 'offline'
+              ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800/60 text-rose-900 dark:text-rose-200'
+              : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/60 text-amber-950 dark:text-amber-200'
+          }`}
         >
-          {initials}
-        </button>
-      </div>
-    </header>
+          <span className="font-medium leading-snug min-w-0">{syncStatus.detail}</span>
+          {syncStatus.showManualSync && (
+            <button
+              type="button"
+              data-testid="header-manual-sync-btn"
+              onClick={() => attemptSync()}
+              disabled={isSyncing}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[var(--tl-primary)] hover:opacity-95 text-[var(--tl-on-primary)] text-[11px] font-semibold shrink-0 whitespace-nowrap active:scale-95 transition-transform cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
+              <span>Sinkron Data</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 
   return (
@@ -1056,9 +1204,10 @@ export const ExecutorHome: React.FC = () => {
       <AnimatePresence>
         {toastMsg && (
           <motion.div
-            initial={{ opacity: 0, y: -14 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -14 }}
+            initial={{ opacity: 0, y: -12, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -10, scale: 0.98 }}
+            transition={{ duration: 0.18, ease: MOTION_EASE.enter }}
             className="fixed top-4 left-1/2 -translate-x-1/2 z-[110] w-[calc(100%-2rem)] max-w-[400px]"
           >
             <div className="px-4 py-3 rounded-2xl bg-[var(--tl-primary)] text-[var(--tl-on-primary)] shadow-xl flex items-center justify-between gap-2 text-xs font-semibold">
@@ -1080,36 +1229,52 @@ export const ExecutorHome: React.FC = () => {
       </AnimatePresence>
 
       {/* Mobile-First Phone Shell */}
-      <div className={`phone-app ${isWorkflowSubpage ? 'workflow-mode' : ''}`}>
-        {actionError && (
-          <div className="px-4 pt-3">
-            <div
-              role="alert"
-              className="px-3.5 py-2.5 rounded-xl bg-[var(--tl-error-container)] text-[var(--tl-on-error-container)] text-xs font-semibold flex items-center justify-between gap-2"
+      <div inert={Boolean(checkoutHandoff)} className={`phone-app ${isWorkflowSubpage ? 'workflow-mode' : ''}`}>
+        <AnimatePresence initial={false}>
+          {actionError && (
+            <motion.div
+              key="action-error-banner"
+              variants={COLLAPSE_PANEL_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              className="overflow-hidden px-4 pt-3"
             >
-              <span className="flex items-center gap-2 min-w-0">
-                <AlertCircle size={15} className="shrink-0" />
-                <span>{actionError}</span>
-              </span>
-              <button
-                type="button"
-                aria-label="Tutup pesan error"
-                onClick={() => setActionError(null)}
-                className="p-1 cursor-pointer"
+              <div
+                role="alert"
+                className="px-3.5 py-2.5 rounded-xl bg-[var(--tl-error-container)] text-[var(--tl-on-error-container)] text-xs font-semibold flex items-center justify-between gap-2"
               >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-        )}
+                <span className="flex items-center gap-2 min-w-0">
+                  <AlertCircle size={15} className="shrink-0" />
+                  <span>{actionError}</span>
+                </span>
+                <button
+                  type="button"
+                  aria-label="Tutup pesan error"
+                  onClick={() => setActionError(null)}
+                  className="p-1 cursor-pointer"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
+        {!isWorkflowSubpage && renderLiteHeader()}
+
+        <div className="flex-1 flex flex-col overflow-x-clip">
+          <motion.div
+            key={page}
+            initial={pageMotionVariants.initial}
+            animate={pageMotionVariants.animate}
+            className="flex-1 flex flex-col min-w-0"
+          >
         {/* ================================================================= */}
-        {/* BERANDA — GUCIMAS FIELD LITE (COLLAPSED + PROGRESSIVE DISCLOSURE) */}
+        {/* BERANDA - GUCIMAS FIELD LITE (COLLAPSED + PROGRESSIVE DISCLOSURE) */}
         {/* ================================================================= */}
         {page === 'home' && (
           <>
-            {renderLiteHeader()}
-
             <main className="flex-1 px-4 pt-3.5 pb-24 space-y-3.5">
               {/* Greeting + Date + Circular Notification Bell */}
               <div className="flex items-start justify-between gap-3">
@@ -1140,21 +1305,21 @@ export const ExecutorHome: React.FC = () => {
               {/* 3-Column Divided Compact KPI Strip */}
               <section
                 data-tour="kpi-strip"
-                aria-label="Ringkasan Tugas Hari Ini"
-                className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] grid grid-cols-3 divide-x divide-[var(--tl-container)] py-2.5"
+                aria-label="Ringkasan Tugas"
+                className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] grid grid-cols-3 divide-x divide-[var(--tl-border)] py-3"
               >
                 <button
                   type="button"
                   onClick={() => {
-                    setTaskDayTab('today');
+                    selectTaskDayTab('today');
                     navigateTo('jobs', { reset: true });
                   }}
                   className="px-2 text-center cursor-pointer"
                 >
-                  <strong className="block text-[17.5px] font-bold font-mono tabular-nums text-[var(--tl-text)] leading-none">
-                    {activeQueueJobs.length}
+                  <strong className="block text-[18px] font-bold font-mono tabular-nums text-[var(--tl-text)] leading-none">
+                    {categorizedProjects.today.length}
                   </strong>
-                  <span className="block text-[10.5px] font-medium text-[var(--tl-text-variant)] mt-1">
+                  <span className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mt-1">
                     Hari Ini
                   </span>
                 </button>
@@ -1163,37 +1328,38 @@ export const ExecutorHome: React.FC = () => {
                   onClick={() => navigateTo('history', { reset: true })}
                   className="px-2 text-center cursor-pointer"
                 >
-                  <strong className="block text-[17.5px] font-bold font-mono tabular-nums text-[var(--tl-secondary)] leading-none">
+                  <strong className="block text-[18px] font-bold font-mono tabular-nums text-[var(--tl-secondary)] leading-none">
                     {completedJobs.length}
                   </strong>
-                  <span className="block text-[10.5px] font-medium text-[var(--tl-text-variant)] mt-1">
-                    Selesai
+                  <span className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mt-1">
+                    Selesai (semua)
                   </span>
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    pendingCount > 0 ? handleRequestSync() : navigateTo('jobs', { reset: true })
-                  }
+                  onClick={() => {
+                    selectTaskDayTab('all');
+                    navigateTo('jobs', { reset: true });
+                  }}
                   className="px-2 text-center cursor-pointer"
                 >
-                  <strong className="block text-[17.5px] font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 leading-none">
-                    {pendingCount > 0 ? pendingCount : activeQueueJobs.filter(j => j.status !== 'WORKING').length}
+                  <strong className="block text-[18px] font-bold font-mono tabular-nums text-amber-600 dark:text-amber-400 leading-none">
+                    {activeQueueJobs.length}
                   </strong>
-                  <span className="block text-[10.5px] font-medium text-[var(--tl-text-variant)] mt-1">
-                    Pending
+                  <span className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mt-1">
+                    Aktif (semua)
                   </span>
                 </button>
               </section>
 
               {isLoading && (
-                <div className="py-10 rounded-2xl bg-[var(--tl-card)] text-center text-xs font-medium text-[var(--tl-text-variant)] shadow-[var(--tl-shadow-card)]">
+                <div className="py-10 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] text-center text-xs font-medium text-[var(--tl-text-variant)] shadow-[var(--tl-shadow-card)]">
                   Memuat jadwal lapangan hari ini...
                 </div>
               )}
 
               {!isLoading && loadError && (
-                <div className="p-4 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] text-center space-y-2.5">
+                <div className="p-4 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] text-center space-y-2.5">
                   <p className="text-xs text-[var(--tl-text-variant)]">{loadError}</p>
                   <button
                     type="button"
@@ -1209,55 +1375,55 @@ export const ExecutorHome: React.FC = () => {
               {!isLoading && !loadError && homePrimaryTask && (
                 <article
                   data-tour="primary-task"
-                  className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] overflow-hidden"
+                  className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] overflow-hidden"
                 >
                   {/* Top Soft Header Strip */}
-                  <div className="px-4 py-2 bg-[var(--tl-low)] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0 text-[10.5px]">
+                  <div className="px-4 py-2 bg-[var(--tl-low)] border-b border-[var(--tl-border)] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
                       <span className="font-bold uppercase tracking-wider text-[var(--tl-primary)]">
                         Tugas Utama
                       </span>
                       <span className="text-[var(--tl-outline)]">·</span>
                       <span className="font-mono font-semibold text-[var(--tl-text-variant)]">
-                        {formatWoCode(homePrimaryTask.id)}
+                        {formatTaskDisplayCode(homePrimaryTask.id)}
                       </span>
                     </div>
                     <ServiceLabel serviceType={homePrimaryTask.serviceType} />
                   </div>
 
                   <div className="p-3.5 space-y-3">
-                    {/* Status + Time + Radius */}
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-center gap-2">
+                    {/* Structured 2-Cell Status & Geofence Strip */}
+                    <div className="grid grid-cols-2 divide-x divide-[var(--tl-border)] rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] text-[11.5px] overflow-hidden">
+                      <div className="px-2.5 py-2 flex items-center gap-1.5 min-w-0">
                         <StatusPill status={homePrimaryTask.status} />
-                        <span className="font-mono font-medium tabular-nums text-[var(--tl-text-variant)]">
+                        <span className="font-mono font-semibold tabular-nums text-[var(--tl-text-variant)] truncate">
                           {homePrimaryTask.status === 'WORKING'
                             ? elapsedTime
                             : formatTimeWib(homePrimaryTask.scheduledStartTime)}
                         </span>
                       </div>
-                      <span className="inline-flex items-center gap-1 text-[var(--tl-text-variant)] font-medium">
-                        <LocateFixed size={12} className="text-[var(--tl-secondary)]" />
+                      <div className="px-2.5 py-2 flex items-center justify-end gap-1.5 text-[var(--tl-text-variant)] font-semibold">
+                        <LocateFixed size={12.5} className="text-[var(--tl-secondary)] shrink-0" />
                         <span>Radius {homePrimaryTask.projectRadius || 100}m</span>
-                      </span>
+                      </div>
                     </div>
 
                     {/* Title */}
                     <div>
-                      <h2 className="text-[15.5px] font-bold text-[var(--tl-text)] leading-snug">
+                      <h2 className="text-[16px] font-bold text-[var(--tl-text)] leading-snug">
                         {homePrimaryTask.projectName}
                       </h2>
                     </div>
 
                     {/* Inset Location & Time Card */}
-                    <div className="rounded-xl bg-[var(--tl-low)] p-3 text-xs">
+                    <div className="rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] p-3 text-xs">
                       <div className="flex items-start gap-2">
                         <MapPin size={14} className="text-[var(--tl-secondary)] shrink-0 mt-0.5" />
                         <div className="min-w-0">
-                          <strong className="block text-[12px] text-[var(--tl-text)] font-semibold truncate">
+                          <strong className="block text-[12.5px] text-[var(--tl-text)] font-bold truncate">
                             {homePrimaryTask.clientName || 'Lokasi Klien'}
                           </strong>
-                          <span className="block text-[11px] text-[var(--tl-text-variant)] line-clamp-2 mt-0.5 leading-relaxed">
+                          <span className="block text-[11.5px] text-[var(--tl-text-variant)] line-clamp-2 mt-0.5 leading-relaxed">
                             {homePrimaryTask.projectAddress}
                           </span>
                         </div>
@@ -1265,7 +1431,7 @@ export const ExecutorHome: React.FC = () => {
                     </div>
 
                     {/* Progressive Disclosure Accordion (Collapsed by Default) */}
-                    <details className="group rounded-xl bg-[var(--tl-low)]/75 overflow-hidden">
+                    <details className="group rounded-xl bg-[var(--tl-low)]/75 border border-[var(--tl-border)] overflow-hidden">
                       <summary className="min-h-[42px] px-3.5 py-2.5 flex items-center justify-between text-xs font-bold text-[var(--tl-primary)] cursor-pointer select-none list-none">
                         <span>Lihat Detail Rute &amp; Scope</span>
                         <ChevronDown
@@ -1336,7 +1502,7 @@ export const ExecutorHome: React.FC = () => {
                                 Tim Pelaksana (
                                 {(homePrimaryTask.teamMembers?.length
                                   ? homePrimaryTask.teamMembers
-                                  : [{ name: user.name }]
+                                  : [{ name: homePrimaryTask.executorName }]
                                 ).length}{' '}
                                 Orang)
                               </span>
@@ -1345,61 +1511,9 @@ export const ExecutorHome: React.FC = () => {
                           </button>
 
                           {showTeamPicker && (
-                            <div className="mt-2.5 space-y-2">
-                              <div className="flex flex-wrap gap-1.5">
-                                {companyTechs.map(t => {
-                                  const activeList = homePrimaryTask.teamMembers?.length
-                                    ? homePrimaryTask.teamMembers
-                                    : [{ id: user.uid, name: user.name }];
-                                  const isSel = activeList.some(
-                                    m => m.id === t.id || m.name.toLowerCase() === t.name.toLowerCase()
-                                  );
-                                  return (
-                                    <button
-                                      key={t.id}
-                                      type="button"
-                                      onClick={() =>
-                                        handleToggleQuickTeamMember(homePrimaryTask, {
-                                          id: t.id,
-                                          name: t.name,
-                                          isManual: false,
-                                        })
-                                      }
-                                      className={`min-h-[32px] px-2.5 rounded-full text-[11px] font-semibold cursor-pointer ${
-                                        isSel
-                                          ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]'
-                                          : 'bg-[var(--tl-card)] text-[var(--tl-text)]'
-                                      }`}
-                                    >
-                                      {isSel ? '✓ ' : '+ '}
-                                      {t.name}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="text"
-                                  value={quickManualName}
-                                  onChange={e => setQuickManualName(e.target.value)}
-                                  placeholder="Tambah rekan manual..."
-                                  className="flex-1 h-9 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)]"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (!quickManualName.trim()) return;
-                                    handleToggleQuickTeamMember(homePrimaryTask, {
-                                      name: quickManualName.trim(),
-                                      isManual: true,
-                                    });
-                                    setQuickManualName('');
-                                  }}
-                                  className="h-9 px-3 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-xs font-bold cursor-pointer"
-                                >
-                                  Tambah
-                                </button>
-                              </div>
+                            <div className="mt-2 text-xs text-[var(--tl-text)]">
+                              {(homePrimaryTask.teamMembers || []).map((member, index) => <div key={member.id || index}>{member.name}</div>)}
+                              <p className="mt-1 text-[var(--tl-text-variant)]">Perubahan anggota tim dilakukan oleh Admin.</p>
                             </div>
                           )}
                         </div>
@@ -1448,21 +1562,21 @@ export const ExecutorHome: React.FC = () => {
               {!isLoading && !loadError && !homePrimaryTask && (
                 <article
                   data-tour="primary-task"
-                  className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] p-5 text-center space-y-3"
+                  className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] p-5 text-center space-y-3"
                 >
                   <div className="w-11 h-11 rounded-2xl bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] flex items-center justify-center mx-auto">
                     <CheckCircle2 size={22} />
                   </div>
                   <div>
-                    <h2 className="text-[14px] font-bold text-[var(--tl-text)]">Semua Tugas Hari Ini Selesai</h2>
-                    <p className="text-[11.5px] text-[var(--tl-text-variant)] mt-1 leading-relaxed">
+                    <h2 className="text-[14.5px] font-bold text-[var(--tl-text)]">Tidak Ada Tugas Aktif Hari Ini</h2>
+                    <p className="text-[12px] text-[var(--tl-text-variant)] mt-1 leading-relaxed">
                       Buka menu Tugas untuk memeriksa jadwal lain atau tambahkan lokasi lapangan baru.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
-                      setTaskDayTab('all');
+                      selectTaskDayTab('all');
                       navigateTo('jobs', { reset: true });
                     }}
                     className="w-full min-h-[44px] rounded-xl bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[12.5px] font-semibold cursor-pointer"
@@ -1477,16 +1591,16 @@ export const ExecutorHome: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowCreateProject(true)}
-                  className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] p-3 flex items-center gap-2.5 text-left active:scale-[0.98] transition-transform cursor-pointer"
+                  className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] p-3 flex items-center gap-2.5 text-left active:scale-[0.98] transition-transform cursor-pointer"
                 >
-                  <div className="w-9 h-9 rounded-xl bg-[var(--tl-low)] text-[var(--tl-primary)] flex items-center justify-center shrink-0">
+                  <div className="w-9 h-9 rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] text-[var(--tl-primary)] flex items-center justify-center shrink-0">
                     <PlusCircle size={18} />
                   </div>
                   <div className="min-w-0">
-                    <strong className="block text-[12px] font-semibold text-[var(--tl-text)] truncate">
+                    <strong className="block text-[12.5px] font-bold text-[var(--tl-text)] truncate">
                       Tugas Baru
                     </strong>
-                    <span className="block text-[10.5px] text-[var(--tl-text-variant)] truncate">
+                    <span className="block text-[11px] text-[var(--tl-text-variant)] truncate">
                       Tambah Lokasi
                     </span>
                   </div>
@@ -1496,21 +1610,21 @@ export const ExecutorHome: React.FC = () => {
                   type="button"
                   disabled={isSyncing}
                   onClick={handleRequestSync}
-                  className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] p-3 flex items-center gap-2.5 text-left active:scale-[0.98] transition-transform cursor-pointer"
+                  className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] p-3 flex items-center gap-2.5 text-left active:scale-[0.98] transition-transform cursor-pointer"
                 >
-                  <div className="w-9 h-9 rounded-xl bg-[var(--tl-low)] text-[var(--tl-secondary)] flex items-center justify-center shrink-0">
+                  <div className="w-9 h-9 rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] text-[var(--tl-secondary)] flex items-center justify-center shrink-0">
                     <RefreshCw size={17} className={isSyncing ? 'animate-spin' : ''} />
                   </div>
                   <div className="min-w-0">
-                    <strong className="block text-[12px] font-semibold text-[var(--tl-text)] truncate">
+                    <strong className="block text-[12.5px] font-bold text-[var(--tl-text)] truncate">
                       Sinkron Data
                     </strong>
-                    <span className="block text-[10.5px] text-[var(--tl-text-variant)] truncate">
+                    <span className="block text-[11px] text-[var(--tl-text-variant)] truncate">
                       {isSyncing
                         ? 'Menyinkronkan...'
                         : pendingCount > 0
                         ? `${pendingCount} Antrean`
-                        : 'Tersinkron'}
+                        : freshness === 'fresh' ? 'Data terbaru dimuat' : 'Belum dimuat ulang'}
                     </span>
                   </div>
                 </button>
@@ -1519,20 +1633,20 @@ export const ExecutorHome: React.FC = () => {
               {/* Jadwal Berikutnya */}
               <section data-tour="upcoming-jobs" className="space-y-2">
                 <div className="flex items-center justify-between px-0.5">
-                  <h2 className="text-[13.5px] font-bold text-[var(--tl-text)]">
+                  <h2 className="text-[14px] font-bold text-[var(--tl-text)]">
                     Jadwal Berikutnya ({upcomingHomeJobs.length})
                   </h2>
                   <button
                     type="button"
                     onClick={() => navigateTo('jobs', { reset: true })}
-                    className="text-[11.5px] font-semibold text-[var(--tl-secondary)] hover:underline cursor-pointer"
+                    className="text-[12px] font-semibold text-[var(--tl-secondary)] hover:underline cursor-pointer"
                   >
                     Lihat Semua
                   </button>
                 </div>
 
                 {upcomingHomeJobs.length > 0 ? (
-                  <div className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] divide-y divide-[var(--tl-container)] overflow-hidden">
+                  <div className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] divide-y divide-[var(--tl-border)] overflow-hidden">
                     {upcomingHomeJobs.map(job => (
                       <button
                         key={job.id}
@@ -1547,16 +1661,16 @@ export const ExecutorHome: React.FC = () => {
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-[10.5px] font-mono font-semibold text-[var(--tl-text-variant)] tabular-nums">
+                            <span className="text-[11px] font-mono font-semibold text-[var(--tl-text-variant)] tabular-nums">
                               {formatTimeWib(job.scheduledStartTime)}
                             </span>
                             <span className="text-[10.5px] text-[var(--tl-outline)]">·</span>
                             <ServiceLabel serviceType={job.serviceType} />
                           </div>
-                          <strong className="block text-[13px] font-semibold text-[var(--tl-text)] truncate">
+                          <strong className="block text-[13.5px] font-bold text-[var(--tl-text)] truncate">
                             {job.projectName}
                           </strong>
-                          <p className="text-[11px] text-[var(--tl-text-variant)] truncate">
+                          <p className="text-[11.5px] text-[var(--tl-text-variant)] truncate">
                             {job.clientName || job.projectAddress}
                           </p>
                         </div>
@@ -1568,8 +1682,81 @@ export const ExecutorHome: React.FC = () => {
                     ))}
                   </div>
                 ) : (
-                  <div className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] p-4 text-center text-xs text-[var(--tl-text-variant)]">
+                  <div className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] p-4 text-center text-xs text-[var(--tl-text-variant)]">
                     Tidak ada jadwal antrean tambahan hari ini.
+                  </div>
+                )}
+              </section>
+
+              {/* Riwayat Pekerjaan Terbaru — Date-Categorized Quick Tracking Panel */}
+              <section
+                data-testid="home-history-preview"
+                data-tour="home-history-preview"
+                className="space-y-2"
+              >
+                <div className="flex items-center justify-between px-0.5">
+                  <h2 className="text-[14px] font-bold text-[var(--tl-text)]">
+                    Riwayat Pekerjaan ({completedJobs.length})
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('history', { reset: true })}
+                    className="text-[12px] font-semibold text-[var(--tl-secondary)] hover:underline cursor-pointer"
+                  >
+                    Lihat Semua
+                  </button>
+                </div>
+
+                {recentHistoryGroups.length > 0 ? (
+                  <div className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] overflow-hidden divide-y divide-[var(--tl-border)]">
+                    {recentHistoryGroups.map(group => (
+                      <div key={group.dateKey}>
+                        <div className="px-3.5 py-2 bg-[var(--tl-low)] border-b border-[var(--tl-border)] flex items-center justify-between text-[11px]">
+                          <span className="font-bold text-[var(--tl-text)]">{group.title}</span>
+                          <span className="text-[var(--tl-text-variant)]">{group.subtitle}</span>
+                        </div>
+                        <div className="divide-y divide-[var(--tl-border)]">
+                          {group.reports.map(rep => (
+                            <button
+                              key={rep.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedReportId(rep.id);
+                                setIsViewingHistoryDetail(true);
+                                navigateTo('completion');
+                              }}
+                              className="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--tl-low)]/50 active:scale-[0.99] transition-all cursor-pointer"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex items-center gap-1.5 text-[11px]">
+                                  <span className="font-mono font-semibold text-[var(--tl-text-variant)]">
+                                    {formatTaskDisplayCode(rep.id)}
+                                  </span>
+                                  <span className="text-[var(--tl-outline)]">·</span>
+                                  <ServiceLabel serviceType={rep.serviceType} />
+                                </div>
+                                <strong className="block text-[13px] font-bold text-[var(--tl-text)] truncate">
+                                  {rep.projectName}
+                                </strong>
+                                <p className="text-[11px] text-[var(--tl-text-variant)] truncate">
+                                  {rep.clientName || rep.projectAddress}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[11px] font-mono text-[var(--tl-text-variant)] tabular-nums">
+                                  {formatTimeWib(rep.checkOutAt || rep.createdAt)}
+                                </span>
+                                <ChevronRight size={14} className="text-[var(--tl-outline)]" />
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] p-4 text-center text-xs text-[var(--tl-text-variant)]">
+                    Laporan pekerjaan yang telah selesai akan tercatat di sini berdasarkan tanggal.
                   </div>
                 )}
               </section>
@@ -1582,8 +1769,6 @@ export const ExecutorHome: React.FC = () => {
         {/* ================================================================= */}
         {page === 'jobs' && (
           <>
-            {renderLiteHeader()}
-
             <main className="flex-1 px-4 pt-3.5 pb-24 space-y-3.5">
               {/* Page Title & Month Label */}
               <div className="flex items-start justify-between gap-2">
@@ -1600,62 +1785,96 @@ export const ExecutorHome: React.FC = () => {
                 </span>
               </div>
 
+              <ClaimableTasksPanel key={`${user?.companyId || ''}:${user?.uid || ''}`} isOnline={isOnline} onClaimed={loadData} />
+
               {/* 3-Day Temporal Segmented Switcher (+ Semua when tasks exist outside 3-day window) */}
-              <div
-                role="tablist"
-                aria-label="Filter Hari Tugas"
-                className={`grid ${hasOutsideThreeDayTasks ? 'grid-cols-4' : 'grid-cols-3'} p-1 rounded-2xl bg-[var(--tl-low)] gap-1`}
-              >
-                {(
-                  [
-                    { id: 'yesterday', label: 'Kemarin', count: categorizedProjects.yesterday.length },
-                    { id: 'today', label: 'Hari Ini', count: categorizedProjects.today.length },
-                    { id: 'tomorrow', label: 'Besok', count: categorizedProjects.tomorrow.length },
-                    ...(hasOutsideThreeDayTasks
-                      ? [{ id: 'all' as const, label: 'Semua', count: categorizedProjects.all.length }]
-                      : []),
-                  ] as const
-                ).map(tab => {
-                  const active = taskDayTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setTaskDayTab(tab.id)}
-                      className={`min-h-[42px] px-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                        active
-                          ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)] shadow-xs'
-                          : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)]'
-                      }`}
-                    >
-                      <span>{tab.label}</span>
-                      {tab.count > 0 && (
-                        <span
-                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded-full ${
-                            active
-                              ? 'bg-white/20 text-white'
-                              : 'bg-[var(--tl-card)] text-[var(--tl-text-variant)]'
-                          }`}
-                        >
-                          {tab.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+              <LayoutGroup id="jobs-day-tabs-group">
+                <div
+                  data-tour="jobs-day-tabs"
+                  role="tablist"
+                  aria-label="Filter Hari Tugas"
+                  className="grid grid-cols-2 sm:grid-cols-5 gap-1 p-1 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)]"
+                >
+                  {(
+                    [
+                      { id: 'yesterday', label: 'Kemarin', count: categorizedProjects.yesterday.length },
+                      { id: 'today', label: 'Hari Ini', count: categorizedProjects.today.length },
+                      { id: 'tomorrow', label: 'Mendatang', count: categorizedProjects.tomorrow.length },
+                      { id: 'archive', label: 'Arsip', count: categorizedProjects.archive.length },
+                      { id: 'all', label: 'Semua', count: categorizedProjects.all.length },
+                    ] as const
+                  ).map(tab => {
+                    const active = taskDayTab === tab.id && !taskDateFilter;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        id={`task-day-${tab.id}`}
+                        aria-controls="task-list-panel"
+                        aria-selected={active}
+                        tabIndex={taskDayTab === tab.id ? 0 : -1}
+                        onKeyDown={e => {
+                          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+                          e.preventDefault();
+                          const at = TASK_DAY_ORDER.indexOf(tab.id);
+                          const index = e.key === 'Home' ? 0 : e.key === 'End' ? TASK_DAY_ORDER.length - 1
+                            : (at + (e.key === 'ArrowLeft' ? -1 : 1) + TASK_DAY_ORDER.length) % TASK_DAY_ORDER.length;
+                          const next = TASK_DAY_ORDER[index];
+                          selectTaskDayTab(next);
+                          document.getElementById(`task-day-${next}`)?.focus();
+                        }}
+                        onClick={() => selectTaskDayTab(tab.id)}
+                        className={`relative min-h-[38px] px-1.5 rounded-xl text-[12px] font-bold transition-colors duration-150 cursor-pointer flex items-center justify-center gap-1 select-none ${
+                          active
+                            ? 'text-[var(--tl-on-primary)]'
+                            : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)]'
+                        }`}
+                      >
+                        {active && (
+                          <motion.span
+                            layoutId="jobs-day-tab-indicator"
+                            transition={MOTION_SPRING.indicator}
+                            aria-hidden="true"
+                            className="absolute inset-0 rounded-xl bg-[var(--tl-primary)] shadow-xs"
+                          />
+                        )}
+                        <span className="relative z-10">{tab.label}</span>
+                        {tab.count > 0 && (
+                          <span
+                            className={`relative z-10 text-[10px] font-mono px-1.5 py-0.5 rounded-full transition-colors duration-150 ${
+                              active
+                                ? 'bg-white/20 text-white'
+                                : 'bg-[var(--tl-low)] text-[var(--tl-text-variant)]'
+                            }`}
+                          >
+                            {tab.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </LayoutGroup>
+
+              <div className="flex items-end gap-2">
+                <label className="flex-1 text-xs font-semibold text-[var(--tl-text-variant)]">
+                  Filter tanggal tugas
+                  <input type="date" aria-label="Filter tanggal tugas" value={taskDateFilter} onChange={e => setTaskDateFilter(e.target.value)} className="mt-1 block w-full h-11 px-3 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] text-[var(--tl-text)]" />
+                </label>
+                {taskDateFilter && <button type="button" onClick={() => setTaskDateFilter('')} className="h-11 px-3 rounded-xl bg-[var(--tl-low)] text-[var(--tl-primary)] text-xs font-bold">Hapus tanggal</button>}
               </div>
 
               {/* Search Input */}
-              <div className="relative flex items-center">
+              <div data-tour="jobs-search" className="relative flex items-center">
                 <Search size={16} className="absolute left-3.5 text-[var(--tl-outline)]" />
                 <input
                   type="text"
+                  aria-label="Cari tugas"
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
-                  placeholder="Cari WO, lokasi, atau klien..."
-                  className="w-full h-11 pl-10 pr-9 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                  placeholder="Cari tugas, lokasi, atau pelanggan…"
+                  className="w-full h-11 pl-10 pr-9 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] text-[12.5px] text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)] transition-shadow"
                 />
                 {searchQuery && (
                   <button
@@ -1670,129 +1889,179 @@ export const ExecutorHome: React.FC = () => {
               </div>
 
               {/* Task Cards Stream */}
-              <div className="space-y-3">
-                {filteredDayTasks.map(({ project, report }) => {
-                  const status = report?.status || (project.lockedAt ? 'COMPLETED' : 'READY');
-                  const isDone = ['COMPLETED', 'REVIEWED', 'FLAGGED'].includes(status);
-                  const isWorking = status === 'WORKING';
-                  const woCode = formatWoCode(report?.id || project.id);
-
+              <div data-tour="jobs-list" id="task-list-panel" role="tabpanel" aria-labelledby={`task-day-${taskDayTab}`} className="overflow-x-clip">
+                {(() => {
+                  const tabMotion = createTabContentVariants(taskDayDir);
                   return (
-                    <article
-                      key={project.id}
-                      className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] p-3.5 space-y-2.5"
+                    <motion.div
+                      key={taskDayTab}
+                      initial={tabMotion.initial}
+                      animate={tabMotion.animate}
+                      className="space-y-3"
                     >
-                      {/* Top Meta Row */}
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-1.5 flex-wrap text-[10.5px]">
-                          <span className="font-mono font-semibold text-[var(--tl-text)]">
-                            {woCode}
-                          </span>
-                          <span className="text-[var(--tl-outline)]">·</span>
-                          <span className="font-mono font-medium text-[var(--tl-text-variant)]">
-                            {formatTimeWib(report?.scheduledStartTime || project.scheduledStartTime)}
-                          </span>
-                          <span className="text-[var(--tl-outline)]">·</span>
-                          <ServiceLabel serviceType={project.serviceType} />
-                        </div>
-                        <StatusPill status={status} />
-                      </div>
+                    {filteredDayTasks.map(({ project, report }, idx) => {
+                      const status = report?.status || (project.lockedAt ? 'COMPLETED' : 'READY');
+                      const isDone = ['COMPLETED', 'REVIEWED', 'FLAGGED'].includes(status);
+                      const isWorking = status === 'WORKING';
+                      const woCode = formatTaskDisplayCode(report?.id || project.id);
+                      const isDetailsOpen = Boolean(expandedJobIds[report.id]);
 
-                      {/* Title & Location */}
-                      <div>
-                        <h2 className="text-[14px] font-semibold text-[var(--tl-text)] leading-snug">
-                          {project.projectName}
-                        </h2>
-                        <p className="text-[11.5px] text-[var(--tl-text-variant)] mt-0.5 flex items-start gap-1">
-                          <MapPin size={12} className="text-[var(--tl-secondary)] shrink-0 mt-0.5" />
-                          <span className="line-clamp-2">{project.clientName ? `${project.clientName} · ` : ''}{project.address}</span>
-                        </p>
-                      </div>
-
-                      {/* Collapsible Accordion: Rincian Tugas & Lokasi (Collapsed by default) */}
-                      <details className="group rounded-xl bg-[var(--tl-low)] overflow-hidden">
-                        <summary className="min-h-[40px] px-3 py-2 flex items-center justify-between text-[11.5px] font-bold text-[var(--tl-primary)] cursor-pointer select-none list-none">
-                          <span>Rincian Tugas &amp; Lokasi</span>
-                          <ChevronDown
-                            size={15}
-                            className="transition-transform duration-200 group-open:rotate-180 text-[var(--tl-secondary)]"
-                          />
-                        </summary>
-                        <div className="px-3 pb-3 pt-1 space-y-2 border-t border-[var(--tl-container)] text-[11.5px]">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[var(--tl-text-variant)]">Tanggal Kerja</span>
-                            <strong className="text-[var(--tl-text)]">{formatShortDateId(project.workDate)}</strong>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="text-[var(--tl-text-variant)]">Radius GPS</span>
-                            <strong className="text-[var(--tl-text)] font-mono">{project.radius || 100} meter</strong>
-                          </div>
-                          {project.focusTarget && (
-                            <div>
-                              <span className="block text-[var(--tl-text-variant)]">Fokus Target</span>
-                              <strong className="text-[var(--tl-text)]">{project.focusTarget}</strong>
+                      return (
+                        <motion.article
+                          key={report.id}
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{
+                            duration: 0.16,
+                            delay: getStaggerDelay(idx, 0.02, 5),
+                            ease: MOTION_EASE.enter,
+                          }}
+                          className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] p-3.5 space-y-2.5"
+                        >
+                          {/* Top Meta Row */}
+                          <div className="flex items-center justify-between gap-2 flex-wrap pb-2 border-b border-[var(--tl-border)]">
+                            <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                              <span className="font-mono font-bold text-[var(--tl-text)]">
+                                {woCode}
+                              </span>
+                              <span className="text-[var(--tl-outline)]">·</span>
+                              <span className="font-mono font-medium text-[var(--tl-text-variant)]">
+                                {formatTimeWib(report?.scheduledStartTime || project.scheduledStartTime)}
+                              </span>
+                              <span className="text-[var(--tl-outline)]">·</span>
+                              <ServiceLabel serviceType={project.serviceType} />
                             </div>
-                          )}
-                          {project.notes && (
-                            <p className="text-[var(--tl-text-variant)] bg-[var(--tl-card)] rounded-lg p-2">
-                              {project.notes}
+                            <StatusPill status={status} />
+                          </div>
+
+                          {/* Title & Location */}
+                          <div>
+                            <h2 className="text-[14.5px] font-bold text-[var(--tl-text)] leading-snug">
+                              {project.projectName}
+                            </h2>
+                            <p className="text-[12px] text-[var(--tl-text-variant)] mt-0.5 flex items-start gap-1">
+                              <MapPin size={12.5} className="text-[var(--tl-secondary)] shrink-0 mt-0.5" />
+                              <span className="line-clamp-2">{project.clientName ? `${project.clientName} · ` : ''}{project.address}</span>
                             </p>
-                          )}
-                        </div>
-                      </details>
+                          </div>
 
-                      {/* Action CTA */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedProjectDetailId(project.id);
-                          if (report) setSelectedReportId(report.id);
-                          if (isDone && report) {
-                            setIsViewingHistoryDetail(true);
-                            navigateTo('completion');
-                          } else if (isWorking && report) {
-                            setIsViewingHistoryDetail(false);
-                            navigateTo('worksheet');
-                          } else {
-                            setIsViewingHistoryDetail(false);
-                            navigateTo('task-detail');
-                          }
-                        }}
-                        className={`w-full min-h-[42px] px-4 rounded-xl text-[12px] font-semibold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer ${
-                          isDone
-                            ? 'bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-text)]'
-                            : 'bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)]'
-                        }`}
-                      >
-                        <span>
-                          {isDone
-                            ? 'Lihat Bukti Selesai'
-                            : isWorking
-                            ? 'Lanjutkan Kerja'
-                            : 'Mulai Kerjakan'}
-                        </span>
-                        <ArrowRight size={14} />
-                      </button>
-                    </article>
-                  );
-                })}
+                          {/* Smooth Collapsible Accordion: Rincian Tugas & Lokasi (Collapsed by default) */}
+                          <div className="rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] overflow-hidden">
+                            <button
+                              type="button"
+                              aria-expanded={isDetailsOpen}
+                              onClick={() => toggleJobDetails(report.id)}
+                              className="w-full min-h-[40px] px-3 py-2 flex items-center justify-between text-[11.5px] font-bold text-[var(--tl-primary)] cursor-pointer select-none transition-colors hover:bg-[var(--tl-container)]/40"
+                            >
+                              <span>Rincian Tugas &amp; Lokasi</span>
+                              <ChevronDown
+                                size={15}
+                                className={`transition-transform duration-200 ease-out text-[var(--tl-secondary)] ${
+                                  isDetailsOpen ? 'rotate-180' : 'rotate-0'
+                                }`}
+                              />
+                            </button>
+                            <AnimatePresence initial={false}>
+                              {isDetailsOpen && (
+                                <motion.div
+                                  key={`job-details-${report.id}`}
+                                  variants={COLLAPSE_PANEL_VARIANTS}
+                                  initial="initial"
+                                  animate="animate"
+                                  exit="exit"
+                                  className="overflow-hidden"
+                                >
+                                  <div className="px-3 pb-3 pt-2 space-y-2 border-t border-[var(--tl-container)] text-[11.5px]">
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-[var(--tl-text-variant)]">Tanggal Kerja</span>
+                                      <strong className="text-[var(--tl-text)]">{formatShortDateId(fieldTaskDate(report, project))}</strong>
+                                    </div>
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-[var(--tl-text-variant)]">Radius GPS</span>
+                                      <strong className="text-[var(--tl-text)] font-mono">{project.radius || 100} meter</strong>
+                                    </div>
+                                    {project.focusTarget && (
+                                      <div>
+                                        <span className="block text-[var(--tl-text-variant)]">Fokus Target</span>
+                                        <strong className="text-[var(--tl-text)]">{project.focusTarget}</strong>
+                                      </div>
+                                    )}
+                                    {project.notes && (
+                                      <p className="text-[var(--tl-text-variant)] bg-[var(--tl-card)] rounded-lg p-2">
+                                        {project.notes}
+                                      </p>
+                                    )}
+                                  </div>
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                          </div>
 
-                {filteredDayTasks.length === 0 && (
-                  <div className="p-8 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] text-center space-y-2.5">
-                    <p className="text-xs font-medium text-[var(--tl-text-variant)]">
-                      Tidak ada jadwal tugas pada pilihan hari ini.
-                    </p>
-                    {taskDayTab !== 'all' && projects.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setTaskDayTab('all')}
-                        className="min-h-[38px] px-4 rounded-xl bg-[var(--tl-low)] text-[var(--tl-primary)] text-xs font-bold cursor-pointer"
+                          {/* Action CTA */}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedProjectDetailId(project.id);
+                              if (!report) {
+                                setSelectedReportId(null);
+                                showToast('Tugas belum ditetapkan kepada Anda.');
+                                return;
+                              }
+                              setSelectedReportId(report.id);
+                              if (isDone && report) {
+                                setIsViewingHistoryDetail(true);
+                                navigateTo('completion');
+                              } else if (isWorking && report) {
+                                setIsViewingHistoryDetail(false);
+                                navigateTo('worksheet');
+                              } else {
+                                setIsViewingHistoryDetail(false);
+                                navigateTo('task-detail');
+                              }
+                            }}
+                            className={`w-full min-h-[42px] px-4 rounded-xl text-[12px] font-semibold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all cursor-pointer ${
+                              isDone
+                                ? 'bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-text)]'
+                                : 'bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)]'
+                            }`}
+                          >
+                            <span>
+                              {isDone
+                                ? 'Lihat Bukti Selesai'
+                                : isWorking
+                                ? 'Lanjutkan Kerja'
+                                : status === 'DRAFT' ? 'Lihat Detail' : 'Mulai Kerjakan'}
+                            </span>
+                            <ArrowRight size={14} />
+                          </button>
+                        </motion.article>
+                      );
+                    })}
+
+                    {filteredDayTasks.length === 0 && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.16, ease: MOTION_EASE.enter }}
+                        className="p-8 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] text-center space-y-2.5"
                       >
-                        Tampilkan Semua ({projects.length})
-                      </button>
+                        <p className="text-xs font-medium text-[var(--tl-text-variant)]">
+                          Tidak ada jadwal tugas yang sesuai dengan filter.
+                        </p>
+                        {taskDayTab !== 'all' && categorizedProjects.all.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => selectTaskDayTab('all')}
+                            className="min-h-[38px] px-4 rounded-xl bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-primary)] text-xs font-bold cursor-pointer transition-colors"
+                          >
+                            Tampilkan Semua ({categorizedProjects.all.length})
+                          </button>
+                        )}
+                      </motion.div>
                     )}
-                  </div>
-                )}
+                    </motion.div>
+                  );
+                })()}
               </div>
             </main>
           </>
@@ -1804,10 +2073,13 @@ export const ExecutorHome: React.FC = () => {
         {page === 'task-detail' &&
           (() => {
             const projObj = projects.find(p => p.id === selectedProjectDetailId);
-            const repObj =
-              reports.find(r => r.id === selectedReportId) ||
-              (projObj ? reports.find(r => r.projectId === projObj.id) : undefined) ||
-              activeTaskReport;
+            const repObj = resolveSelectedTask(reports, selectedReportId, selectedProjectDetailId);
+            if (!repObj) return (
+              <div className="p-4 space-y-4">
+                <p role="alert">Tugas tidak tersedia atau belum ditetapkan kepada Anda.</p>
+                <button type="button" onClick={() => navigateTo('jobs', { reset: true })}>Kembali ke daftar tugas</button>
+              </div>
+            );
 
             const titleText = repObj?.projectName || projObj?.projectName || 'Detail Tugas';
             const clientText = repObj?.clientName || projObj?.clientName || 'Pelanggan Operasional';
@@ -1816,7 +2088,7 @@ export const ExecutorHome: React.FC = () => {
             const serviceType = repObj?.serviceType || projObj?.serviceType || 'GENERAL_PEST_CONTROL';
             const lat = repObj?.projectLatitude ?? projObj?.latitude;
             const lng = repObj?.projectLongitude ?? projObj?.longitude;
-            const schedStr = `${formatShortDateId(repObj?.createdAt || projObj?.workDate || projObj?.createdAt)} · ${formatTimeWib(
+            const schedStr = `${formatShortDateId(fieldTaskDate(repObj, projObj))} · ${formatTimeWib(
               repObj?.scheduledStartTime || projObj?.scheduledStartTime
             )}`;
 
@@ -1845,7 +2117,7 @@ export const ExecutorHome: React.FC = () => {
                   <div className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-mono font-semibold text-[var(--tl-text-variant)]">
-                        {formatWoCode(repObj?.id || projObj?.id)}
+                        {formatTaskDisplayCode(repObj?.id || projObj?.id)}
                       </span>
                       <ServiceLabel serviceType={serviceType} />
                     </div>
@@ -1868,7 +2140,7 @@ export const ExecutorHome: React.FC = () => {
                           <small className="text-[11px] text-[var(--tl-text-variant)]">
                             Radius validasi GPS: {radiusMeters} meter
                           </small>
-                          {typeof lat === 'number' && typeof lng === 'number' && (
+                          {isUsableLocation(lat, lng, 1) && (
                             <a
                               href={`https://maps.google.com/?q=${lat},${lng}`}
                               target="_blank"
@@ -1894,68 +2166,16 @@ export const ExecutorHome: React.FC = () => {
                             <Users size={15} className="text-[var(--tl-secondary)]" />
                             <span>
                               Tim Bertugas (
-                              {(repObj.teamMembers?.length ? repObj.teamMembers : [{ name: user.name }]).length} Orang)
+                              {(repObj.teamMembers?.length ? repObj.teamMembers : [{ name: repObj.executorName }]).length} Orang)
                             </span>
                           </span>
                           {showTeamPicker ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
                         </button>
 
                         {showTeamPicker && (
-                          <div className="mt-3 space-y-2.5">
-                            <div className="flex flex-wrap gap-1.5">
-                              {companyTechs.map(t => {
-                                const activeList = repObj.teamMembers?.length
-                                  ? repObj.teamMembers
-                                  : [{ id: user.uid, name: user.name }];
-                                const isSel = activeList.some(
-                                  m => m.id === t.id || m.name.toLowerCase() === t.name.toLowerCase()
-                                );
-                                return (
-                                  <button
-                                    key={t.id}
-                                    type="button"
-                                    onClick={() =>
-                                      handleToggleQuickTeamMember(repObj, {
-                                        id: t.id,
-                                        name: t.name,
-                                        isManual: false,
-                                      })
-                                    }
-                                    className={`min-h-[34px] px-3 rounded-full text-[11px] font-semibold cursor-pointer ${
-                                      isSel
-                                        ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]'
-                                        : 'bg-[var(--tl-card)] text-[var(--tl-text)]'
-                                    }`}
-                                  >
-                                    {isSel ? '✓ ' : '+ '}
-                                    {t.name}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                value={quickManualName}
-                                onChange={e => setQuickManualName(e.target.value)}
-                                placeholder="Tambah anggota manual..."
-                                className="flex-1 h-10 px-3 rounded-xl bg-[var(--tl-card)] text-xs text-[var(--tl-text)]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!quickManualName.trim()) return;
-                                  handleToggleQuickTeamMember(repObj, {
-                                    name: quickManualName.trim(),
-                                    isManual: true,
-                                  });
-                                  setQuickManualName('');
-                                }}
-                                className="h-10 px-3.5 rounded-xl bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-xs font-bold cursor-pointer"
-                              >
-                                Tambah
-                              </button>
-                            </div>
+                          <div className="mt-2 text-xs text-[var(--tl-text)]">
+                            {(repObj.teamMembers || []).map((member, index) => <div key={member.id || index}>{member.name}</div>)}
+                            <p className="mt-1 text-[var(--tl-text-variant)]">Perubahan anggota tim dilakukan oleh Admin.</p>
                           </div>
                         )}
                       </div>
@@ -1964,7 +2184,9 @@ export const ExecutorHome: React.FC = () => {
                 </main>
 
                 <div className="tech-sticky-tray">
-                  {repObj && (repObj.status === 'READY' || repObj.status === 'DRAFT') ? (
+                  {repObj.status === 'DRAFT' ? (
+                    <p role="status" className="w-full rounded-xl p-3 bg-[var(--tl-low)] text-xs font-semibold text-[var(--tl-text-variant)] text-center">Menunggu Admin menyiapkan tugas.</p>
+                  ) : repObj.status === 'READY' ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -2010,6 +2232,12 @@ export const ExecutorHome: React.FC = () => {
         {/* ================================================================= */}
         {/* CHECK-IN GPS (SATU LAYAR TENANG)                                  */}
         {/* ================================================================= */}
+        {['gps', 'worksheet', 'completion'].includes(page) && !activeTaskReport && (
+          <div className="p-4 space-y-4">
+            <p role="alert">Tugas tidak tersedia atau belum ditetapkan kepada Anda.</p>
+            <button type="button" onClick={() => navigateTo('jobs', { reset: true })}>Kembali ke daftar tugas</button>
+          </div>
+        )}
         {page === 'gps' && activeTaskReport && (
           <div className="flex flex-col min-h-full bg-[var(--tl-surface)]">
             <header
@@ -2037,22 +2265,26 @@ export const ExecutorHome: React.FC = () => {
                   <Navigation size={23} />
                 </div>
                 <span className="block text-[11px] font-mono font-semibold text-[var(--tl-text-variant)]">
-                  {formatWoCode(activeTaskReport.id)}
+                  {formatTaskDisplayCode(activeTaskReport.id)}
                 </span>
                 <h1 className="text-[15.5px] font-bold text-[var(--tl-text)] leading-snug">
                   {activeTaskReport.projectName}
                 </h1>
                 <p className="text-[12px] text-[var(--tl-text-variant)] leading-relaxed">
-                  Ambil 1 foto kehadiran untuk memvalidasi posisi GPS di area kerja (radius{' '}
-                  <strong className="text-[var(--tl-text)]">{activeTaskReport.projectRadius}m</strong>).
+                  {resolveAttendanceAnchor(activeTaskReport).provisional
+                    ? 'Pin proyek belum ditetapkan. GPS check-in pertama digunakan sebagai pin sementara untuk laporan ini, bukan pin proyek. Wajib tinjauan Admin.'
+                    : `Ambil foto kehadiran dengan GPS aktif (radius ${resolveAttendanceAnchor(activeTaskReport).radius}m). Di luar radius tetap boleh bekerja dan wajib tinjauan Admin.`}
                 </p>
               </div>
             </main>
 
             <div className="tech-sticky-tray">
+              {!isOnline && <p role="status" className="text-xs text-[var(--tl-error)] pb-2">Internet wajib untuk check-in.</p>}
+              {activeTaskReport.status !== 'READY' && <p role="status" className="text-xs pb-2">Status tugas telah berubah. Buka kembali daftar tugas.</p>}
               <button
                 type="button"
                 onClick={() => handleRequestCheckInCamera(activeTaskReport)}
+                disabled={!isOnline || activeTaskReport.status !== 'READY'}
                 className="w-full min-h-[46px] rounded-xl bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] text-[12.5px] font-semibold flex items-center justify-center gap-2 active:scale-[0.98] cursor-pointer"
               >
                 <Camera size={16} />
@@ -2072,10 +2304,17 @@ export const ExecutorHome: React.FC = () => {
             technicianName={user.name}
             technicianNip={user.nip}
             isOnline={isOnline}
+            syncState={syncStatus.state}
+            pendingCount={pendingCount}
+            isSyncing={isSyncing}
+            onManualSync={() => attemptSync()}
             onBack={() => goBack('home')}
-            onCapturePhoto={tag =>
-              setActiveCameraAction({ type: 'PROGRESS', report: activeTaskReport, photoTag: tag })
-            }
+            onOpenGuide={handleOpenGuidePrompt}
+            onCapturePhoto={tag => {
+              if (!navigator.onLine) setActionError('Internet wajib untuk unggah foto progres.');
+              else if (attendanceNeedsRefresh.current) setActionError('Muat ulang tugas sebelum mengambil bukti baru.');
+              else setActiveCameraAction({ type: 'PROGRESS', report: activeTaskReport, photoTag: tag });
+            }}
             onViewPhoto={photo => setViewingPhoto(photo)}
             onSaveTreatment={handleSaveTreatmentFromWorksheet}
             onProceedToClientSign={handleProceedToClientSign}
@@ -2094,6 +2333,7 @@ export const ExecutorHome: React.FC = () => {
             pendingQueueCount={pendingCount}
             isSyncing={isSyncing}
             isHistoryDetail={isViewingHistoryDetail}
+            onOpenGuide={handleOpenGuidePrompt}
             onSyncNow={handleRequestSync}
             onViewPhoto={photo => setViewingPhoto(photo)}
             onBack={() => goBack(isViewingHistoryDetail ? 'history' : 'home')}
@@ -2105,223 +2345,50 @@ export const ExecutorHome: React.FC = () => {
         {/* ================================================================= */}
         {page === 'history' && (
           <>
-            {renderLiteHeader()}
-
-            <main className="flex-1 px-4 pt-3.5 pb-24 space-y-3.5">
-              {/* Header + Quiet Archive Label */}
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h1 className="text-[17px] font-bold tracking-tight text-[var(--tl-text)]">
-                    Riwayat Pekerjaan
-                  </h1>
-                  <p className="text-[11.5px] text-[var(--tl-text-variant)] mt-0.5">
-                    {filteredHistoryJobs.length} laporan selesai tersimpan
-                  </p>
-                </div>
-                <span className="text-[11px] font-semibold text-[var(--tl-secondary)] pt-1 shrink-0">
-                  Arsip Resmi
-                </span>
-              </div>
-
-              {/* Search + Date Range Toggle */}
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1 flex items-center">
-                  <Search size={16} className="absolute left-3.5 text-[var(--tl-outline)]" />
-                  <input
-                    type="text"
-                    value={historySearch}
-                    onChange={e => setHistorySearch(e.target.value)}
-                    placeholder="Cari WO atau lokasi..."
-                    className="w-full h-11 pl-10 pr-8 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
-                  />
-                  {historySearch && (
-                    <button
-                      type="button"
-                      aria-label="Hapus pencarian riwayat"
-                      onClick={() => setHistorySearch('')}
-                      className="absolute right-2.5 p-1 text-[var(--tl-outline)] hover:text-[var(--tl-text)] cursor-pointer"
-                    >
-                      <X size={15} />
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setShowDateFilter(v => !v)}
-                  aria-label="Filter Rentang Tanggal"
-                  className={`h-11 px-3.5 rounded-2xl text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-[var(--tl-shadow-card)] ${
-                    showDateFilter || dateFrom || dateTo
-                      ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]'
-                      : 'bg-[var(--tl-card)] text-[var(--tl-text)]'
-                  }`}
-                >
-                  <Calendar size={15} />
-                  <span>Tanggal</span>
-                </button>
-              </div>
-
-              {/* Collapsible Filter Rentang Tanggal Card */}
-              {showDateFilter && (
-                <div className="p-4 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] space-y-3">
-                  <div className="flex items-center justify-between">
-                    <strong className="text-xs font-bold text-[var(--tl-text)]">Filter Rentang Tanggal</strong>
-                    {(dateFrom || dateTo) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDateFrom('');
-                          setDateTo('');
-                        }}
-                        className="text-[11px] font-bold text-[var(--tl-error)] cursor-pointer"
-                      >
-                        Reset Rentang
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-[10.5px] font-semibold text-[var(--tl-text-variant)] mb-1">
-                        Dari Tanggal
-                      </label>
-                      <input
-                        type="date"
-                        value={dateFrom}
-                        onChange={e => setDateFrom(e.target.value)}
-                        className="w-full h-10 px-2.5 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10.5px] font-semibold text-[var(--tl-text-variant)] mb-1">
-                        Sampai Tanggal
-                      </label>
-                      <input
-                        type="date"
-                        value={dateTo}
-                        onChange={e => setDateTo(e.target.value)}
-                        className="w-full h-10 px-2.5 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)]"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Active Range Indicator Pill */}
-              {(dateFrom || dateTo) && !showDateFilter && (
-                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--tl-low)] text-[11px] font-semibold text-[var(--tl-primary)]">
-                  <Calendar size={12} />
-                  <span>
-                    {dateFrom ? formatShortDateId(dateFrom) : 'Awal'} – {dateTo ? formatShortDateId(dateTo) : 'Sekarang'}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="Hapus filter tanggal"
-                    onClick={() => {
-                      setDateFrom('');
-                      setDateTo('');
-                    }}
-                    className="p-0.5 cursor-pointer"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              )}
-
-              {/* Category Filter Pills (Semua | Anti Rayap | Pest Control) */}
-              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
-                {(
-                  [
-                    { id: 'ALL', label: `Semua (${completedJobs.length})` },
-                    { id: 'AR', label: 'Anti Rayap' },
-                    { id: 'PCO', label: 'Pest Control' },
-                  ] as const
-                ).map(cat => {
-                  const active = historyCategory === cat.id;
-                  return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => setHistoryCategory(cat.id)}
-                      className={`min-h-[36px] px-3.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                        active
-                          ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]'
-                          : 'bg-[var(--tl-card)] text-[var(--tl-text-variant)] shadow-[var(--tl-shadow-card)]'
-                      }`}
-                    >
-                      {cat.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* History Work Order Cards (Strictly NO confidential client ratings!) */}
-              <div className="space-y-3">
-                {filteredHistoryJobs.map(rep => {
-                  const durationText = formatDurationId(rep.durationSeconds, rep.checkInAt, rep.checkOutAt);
-                  return (
-                    <article
-                      key={rep.id}
-                      className="p-3.5 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-1.5 text-[10.5px]">
-                          <span className="font-mono font-semibold text-[var(--tl-text)]">
-                            {formatWoCode(rep.id)}
-                          </span>
-                          <span className="text-[var(--tl-outline)]">·</span>
-                          <ServiceLabel serviceType={rep.serviceType} />
-                        </div>
-                        <span className="text-[10.5px] font-mono font-medium text-[var(--tl-text-variant)] tabular-nums">
-                          {formatShortDateId(rep.checkOutAt || rep.createdAt)}
-                        </span>
-                      </div>
-
-                      <div>
-                        <strong className="block text-[14px] font-semibold text-[var(--tl-text)] leading-snug truncate">
-                          {rep.projectName}
-                        </strong>
-                        <p className="text-[11.5px] text-[var(--tl-text-variant)] mt-0.5 truncate">
-                          {rep.clientName || rep.projectAddress}
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-3 text-[11px] text-[var(--tl-text-variant)] bg-[var(--tl-low)] rounded-xl px-3 py-2">
-                        <span className="inline-flex items-center gap-1 font-medium">
-                          <Camera size={12} className="text-[var(--tl-secondary)]" />
-                          <span>{rep.photos.length} Foto</span>
-                        </span>
-                        {durationText !== '-' && (
-                          <span className="inline-flex items-center gap-1 font-medium">
-                            <Clock size={12} className="text-[var(--tl-secondary)]" />
-                            <span>{durationText}</span>
-                          </span>
-                        )}
-                        <span className="ml-auto font-semibold text-[var(--tl-secondary)]">Selesai</span>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedReportId(rep.id);
-                          setIsViewingHistoryDetail(true);
-                          navigateTo('completion');
-                        }}
-                        className="w-full min-h-[40px] rounded-xl bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[var(--tl-primary)] text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                      >
-                        <span>Lihat Detail</span>
-                        <ChevronRight size={14} />
-                      </button>
-                    </article>
-                  );
-                })}
-
-                {filteredHistoryJobs.length === 0 && (
-                  <div className="p-8 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] text-center text-xs text-[var(--tl-text-variant)]">
-                    Belum ada riwayat pekerjaan pada rentang atau filter ini.
-                  </div>
-                )}
-              </div>
-            </main>
+            <WorkHistoryPanel
+              completedJobs={completedJobs}
+              downloadingPdfId={downloadingPdfId}
+              onOpenDetail={rep => {
+                setSelectedReportId(rep.id);
+                setIsViewingHistoryDetail(true);
+                navigateTo('completion');
+              }}
+              onRequestDownloadPdf={rep => {
+                if (!navigator.onLine) {
+                  setActionError('Internet wajib untuk memuat foto dan pengesahan PDF lengkap. Sambungkan internet lalu coba lagi.');
+                  return;
+                }
+                confirmAction({
+                  tone: 'primary',
+                  title: 'Unduh Salinan PDF?',
+                  description:
+                    'Muat laporan dan bukti dari server, lalu simpan PDF yang dapat Anda buka tanpa internet.',
+                  details: [
+                    { label: 'Nomor Tugas', value: formatTaskDisplayCode(rep.id) },
+                    { label: 'Lokasi', value: rep.projectName },
+                    { label: 'Dokumentasi', value: `${rep.photos.length} Foto & Pengesahan` },
+                  ],
+                  confirmLabel: 'Ya, Unduh PDF',
+                  onConfirm: async () => {
+                    if (!navigator.onLine) throw new Error('Internet wajib memuat laporan PDF.');
+                    setDownloadingPdfId(rep.id);
+                    try {
+                      const latest = await fetchWorkReport(rep.id);
+                      if (identityRef.current !== identity) return;
+                      const res = await exportReportToPdf(latest, undefined, {
+                        companyId: user?.companyId,
+                        createdBy: latest.executorName || user?.name || 'Teknisi Lapangan',
+                      });
+                      setToastMsg(`PDF tersimpan (${formatFileSizeKb(res.sizeBytes)}): ${res.filename}`);
+                    } catch {
+                      setActionError('Gagal mengunduh file PDF. Silakan coba lagi.');
+                    } finally {
+                      setDownloadingPdfId(null);
+                    }
+                  },
+                });
+              }}
+            />
           </>
         )}
 
@@ -2330,85 +2397,110 @@ export const ExecutorHome: React.FC = () => {
         {/* ================================================================= */}
         {page === 'profile' && (
           <>
-            {renderLiteHeader()}
-
             <main className="flex-1 px-4 pt-3.5 pb-24 space-y-3.5">
               {/* Profile Identity Card */}
-              <div className="p-4 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] text-center space-y-1">
+              <div className="p-4 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] text-center space-y-1">
                 <div className="w-14 h-14 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] font-bold text-base flex items-center justify-center mx-auto shadow-sm">
                   {initials}
                 </div>
-                <h1 className="text-[15.5px] font-bold text-[var(--tl-text)] pt-1">{user.name}</h1>
-                <p className="text-[11px] font-semibold text-[var(--tl-secondary)]">Teknisi Lapangan</p>
-                <p className="text-[11px] font-mono text-[var(--tl-text-variant)] pt-0.5">
+                <h1 className="text-[16px] font-bold text-[var(--tl-text)] pt-1">{user.name}</h1>
+                <p className="text-[11.5px] font-semibold text-[var(--tl-secondary)]">Teknisi Lapangan</p>
+                <p className="text-[11.5px] font-mono text-[var(--tl-text-variant)] pt-0.5">
                   NIP: {user.nip || '-'} · {user.email}
                 </p>
               </div>
 
               {/* 3 Core Monthly Metrics */}
-              <div className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] grid grid-cols-3 divide-x divide-[var(--tl-container)] py-3">
+              <div
+                data-tour="profile-metrics"
+                className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] grid grid-cols-3 divide-x divide-[var(--tl-border)] py-3"
+              >
                 <div className="px-2 text-center">
-                  <strong className="block text-[17px] font-mono font-bold tabular-nums text-[var(--tl-text)]">
+                  <strong className="block text-[17.5px] font-mono font-bold tabular-nums text-[var(--tl-text)]">
                     {monthlyStats.monthlyTasks}
                   </strong>
-                  <span className="text-[10.5px] font-medium text-[var(--tl-text-variant)]">Bulan Ini</span>
+                  <span className="text-[11px] font-semibold text-[var(--tl-text-variant)]">Bulan Ini</span>
                 </div>
                 <div className="px-2 text-center">
-                  <strong className="block text-[17px] font-mono font-bold tabular-nums text-[var(--tl-secondary)]">
-                    {monthlyStats.syncRate}%
+                  <strong className="block text-[17.5px] font-mono font-bold tabular-nums text-[var(--tl-secondary)]">
+                    {monthlyStats.totalCompleted}
                   </strong>
-                  <span className="text-[10.5px] font-medium text-[var(--tl-text-variant)]">Terkirim</span>
+                  <span className="text-[11px] font-semibold text-[var(--tl-text-variant)]">Selesai (semua)</span>
                 </div>
                 <div className="px-2 text-center">
-                  <strong className="block text-[17px] font-mono font-bold tabular-nums text-[var(--tl-text)]">
+                  <strong className="block text-[17.5px] font-mono font-bold tabular-nums text-[var(--tl-text)]">
                     {pendingCount}
                   </strong>
-                  <span className="text-[10.5px] font-medium text-[var(--tl-text-variant)]">Antrean</span>
+                  <span className="text-[11px] font-semibold text-[var(--tl-text-variant)]">Antrean lama (akun)</span>
                 </div>
               </div>
 
               {/* Light / Dark Mode Switcher */}
-              <div className="p-4 rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] space-y-2.5">
+              <div
+                data-tour="profile-theme"
+                className="p-4 rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] space-y-2.5"
+              >
                 <div>
-                  <strong className="block text-xs font-bold text-[var(--tl-text)]">Tampilan Layar</strong>
-                  <small className="text-[11px] text-[var(--tl-text-variant)]">
+                  <strong className="block text-[13px] font-bold text-[var(--tl-text)]">Tampilan Layar</strong>
+                  <small className="text-[11.5px] text-[var(--tl-text-variant)]">
                     Gunakan Mode Gelap saat bekerja di basement atau area minim cahaya.
                   </small>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setTheme('light')}
-                    className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors ${
-                      resolvedTheme === 'light'
-                        ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]'
-                        : 'bg-[var(--tl-low)] text-[var(--tl-text)]'
-                    }`}
-                  >
-                    <Sun size={15} /> Mode Terang
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTheme('dark')}
-                    className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors ${
-                      resolvedTheme === 'dark'
-                        ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]'
-                        : 'bg-[var(--tl-low)] text-[var(--tl-text)]'
-                    }`}
-                  >
-                    <Moon size={15} /> Mode Gelap
-                  </button>
-                </div>
+                <LayoutGroup id="profile-theme-group">
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)]">
+                    <button
+                      type="button"
+                      aria-pressed={resolvedTheme === 'light'}
+                      onClick={() => setTheme('light')}
+                      className={`relative min-h-[40px] rounded-lg text-[12.5px] font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors duration-150 ${
+                        resolvedTheme === 'light'
+                          ? 'text-[var(--tl-on-primary)]'
+                          : 'text-[var(--tl-text)] hover:text-[var(--tl-primary)]'
+                      }`}
+                    >
+                      {resolvedTheme === 'light' && (
+                        <motion.span
+                          layoutId="profile-theme-indicator"
+                          transition={MOTION_SPRING.indicator}
+                          aria-hidden="true"
+                          className="absolute inset-0 rounded-lg bg-[var(--tl-primary)] shadow-xs"
+                        />
+                      )}
+                      <span className="relative z-10 inline-flex items-center gap-2">
+                        <Sun size={15} /> Mode Terang
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={resolvedTheme === 'dark'}
+                      onClick={() => setTheme('dark')}
+                      className={`relative min-h-[40px] rounded-lg text-[12.5px] font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors duration-150 ${
+                        resolvedTheme === 'dark'
+                          ? 'text-[var(--tl-on-primary)]'
+                          : 'text-[var(--tl-text)] hover:text-[var(--tl-primary)]'
+                      }`}
+                    >
+                      {resolvedTheme === 'dark' && (
+                        <motion.span
+                          layoutId="profile-theme-indicator"
+                          transition={MOTION_SPRING.indicator}
+                          aria-hidden="true"
+                          className="absolute inset-0 rounded-lg bg-[var(--tl-primary)] shadow-xs"
+                        />
+                      )}
+                      <span className="relative z-10 inline-flex items-center gap-2">
+                        <Moon size={15} /> Mode Gelap
+                      </span>
+                    </button>
+                  </div>
+                </LayoutGroup>
               </div>
 
-              {cacheNotice && (
-                <div className="px-3.5 py-2.5 rounded-xl bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] text-xs font-semibold">
-                  {cacheNotice}
-                </div>
-              )}
-
               {/* Account & Maintenance Actions */}
-              <div className="rounded-2xl bg-[var(--tl-card)] shadow-[var(--tl-shadow-card)] divide-y divide-[var(--tl-container)] overflow-hidden">
+              <div
+                data-tour="profile-actions"
+                className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] shadow-[var(--tl-shadow-card)] divide-y divide-[var(--tl-border)] overflow-hidden"
+              >
                 {pendingCount > 0 && (
                   <button
                     type="button"
@@ -2420,10 +2512,10 @@ export const ExecutorHome: React.FC = () => {
                       <CloudOff size={18} className="text-amber-600" />
                       <span>
                         <strong className="block text-xs font-bold text-[var(--tl-text)]">
-                          Sinkronkan Antrean Offline ({pendingItems.length})
+                          Antrean Lama ({pendingItems.length})
                         </strong>
                         <small className="text-[11px] text-[var(--tl-text-variant)]">
-                          {isSyncing ? 'Sedang mengirim...' : 'Ketuk untuk kirim ulang'}
+                          {isSyncing ? 'Memuat jadwal...' : 'Tidak dikirim otomatis; hubungi Admin'}
                         </small>
                       </span>
                     </span>
@@ -2431,24 +2523,9 @@ export const ExecutorHome: React.FC = () => {
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={handleRequestClearCache}
-                  className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between text-left cursor-pointer hover:bg-[var(--tl-low)]/60"
-                >
-                  <span className="flex items-center gap-3">
-                    <Trash2 size={18} className="text-[var(--tl-text-variant)]" />
-                    <span>
-                      <strong className="block text-xs font-bold text-[var(--tl-text)]">
-                        Bersihkan Cache Foto
-                      </strong>
-                      <small className="text-[11px] text-[var(--tl-text-variant)]">
-                        Aman, tidak menghapus antrean offline
-                      </small>
-                    </span>
-                  </span>
-                  <ChevronRight size={16} className="text-[var(--tl-outline)]" />
-                </button>
+                <div className="px-4 py-3 text-left text-xs text-[var(--tl-text-variant)]">
+                  Draf lokal dan antrean lama tidak dikirim ulang atau dihapus otomatis. Hubungi Admin jika perlu penanganan bukti yang belum terkirim.
+                </div>
 
                 <button
                   type="button"
@@ -2503,6 +2580,8 @@ export const ExecutorHome: React.FC = () => {
             </main>
           </>
         )}
+          </motion.div>
+        </div>
 
         {/* Dedicated 4-Column Frosted Bottom Navigation (GuciMas Field Lite) */}
         {!isAnyModalOpen && (
@@ -2522,14 +2601,22 @@ export const ExecutorHome: React.FC = () => {
                     setIsViewingHistoryDetail(false);
                     navigateTo('home', { reset: true });
                   }}
-                  className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
+                  className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[var(--tl-low)] text-[var(--tl-primary)] font-semibold'
+                      ? 'text-[var(--tl-primary)] font-semibold'
                       : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] font-medium'
                   }`}
                 >
-                  <Home size={18} strokeWidth={active ? 2.3 : 1.9} />
-                  <span className="text-[10px] leading-none mt-0.5">Beranda</span>
+                  {active && (
+                    <motion.span
+                      layoutId="tech-bottom-nav-indicator"
+                      transition={MOTION_SPRING.indicator}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-xl bg-[var(--tl-low)] pointer-events-none"
+                    />
+                  )}
+                  <Home size={18} strokeWidth={active ? 2.3 : 1.9} className="relative z-10" />
+                  <span className="relative z-10 text-[10px] leading-none mt-0.5">Beranda</span>
                 </button>
               );
             })()}
@@ -2547,13 +2634,21 @@ export const ExecutorHome: React.FC = () => {
                       setIsViewingHistoryDetail(false);
                       navigateTo('jobs', { reset: true });
                     }}
-                    className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
+                    className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                       active
-                        ? 'bg-[var(--tl-low)] text-[var(--tl-primary)] font-semibold'
+                        ? 'text-[var(--tl-primary)] font-semibold'
                         : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] font-medium'
                     }`}
                   >
-                    <span className="relative">
+                    {active && (
+                      <motion.span
+                        layoutId="tech-bottom-nav-indicator"
+                        transition={MOTION_SPRING.indicator}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-xl bg-[var(--tl-low)] pointer-events-none"
+                      />
+                    )}
+                    <span className="relative z-10">
                       <ClipboardList size={18} strokeWidth={active ? 2.3 : 1.9} />
                       {activeQueueJobs.length > 0 && (
                         <span className="absolute -top-1.5 -right-2.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--tl-secondary)] text-white text-[9px] font-bold flex items-center justify-center">
@@ -2561,7 +2656,7 @@ export const ExecutorHome: React.FC = () => {
                         </span>
                       )}
                     </span>
-                    <span className="text-[10px] leading-none mt-0.5">Tugas</span>
+                    <span className="relative z-10 text-[10px] leading-none mt-0.5">Tugas</span>
                   </button>
                 );
               })()}
@@ -2577,14 +2672,22 @@ export const ExecutorHome: React.FC = () => {
                       setIsViewingHistoryDetail(false);
                       navigateTo('history', { reset: true });
                     }}
-                    className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
+                    className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                       active
-                        ? 'bg-[var(--tl-low)] text-[var(--tl-primary)] font-semibold'
+                        ? 'text-[var(--tl-primary)] font-semibold'
                         : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] font-medium'
                     }`}
                   >
-                    <History size={18} strokeWidth={active ? 2.3 : 1.9} />
-                    <span className="text-[10px] leading-none mt-0.5">Riwayat</span>
+                    {active && (
+                      <motion.span
+                        layoutId="tech-bottom-nav-indicator"
+                        transition={MOTION_SPRING.indicator}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-xl bg-[var(--tl-low)] pointer-events-none"
+                      />
+                    )}
+                    <History size={18} strokeWidth={active ? 2.3 : 1.9} className="relative z-10" />
+                    <span className="relative z-10 text-[10px] leading-none mt-0.5">Riwayat</span>
                   </button>
                 );
               })()}
@@ -2603,25 +2706,28 @@ export const ExecutorHome: React.FC = () => {
                     setIsViewingHistoryDetail(false);
                     navigateTo('profile', { reset: true });
                   }}
-                  className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
+                  className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[var(--tl-low)] text-[var(--tl-primary)] font-semibold'
+                      ? 'text-[var(--tl-primary)] font-semibold'
                       : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] font-medium'
                   }`}
                 >
-                  <UserIcon size={18} strokeWidth={active ? 2.3 : 1.9} />
-                  <span className="text-[10px] leading-none mt-0.5">Profil</span>
+                  {active && (
+                    <motion.span
+                      layoutId="tech-bottom-nav-indicator"
+                      transition={MOTION_SPRING.indicator}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-xl bg-[var(--tl-low)] pointer-events-none"
+                    />
+                  )}
+                  <UserIcon size={18} strokeWidth={active ? 2.3 : 1.9} className="relative z-10" />
+                  <span className="relative z-10 text-[10px] leading-none mt-0.5">Profil</span>
                 </button>
               );
             })()}
           </nav>
         )}
 
-        {/* Hidden compatibility markers for automated QA suite */}
-        <span className="sr-only">
-          Selamat Pagi Jadwal Detail Hari ini Notes : Clock In MoreVerticalDetail Proyek Detail Riwayat Completed
-          <MoreVertical size={1} />
-        </span>
       </div>
 
       {/* Modals & Sheets */}
@@ -2635,84 +2741,141 @@ export const ExecutorHome: React.FC = () => {
         <CameraCaptureModal
           photoType={activeCameraAction.type}
           projectName={activeCameraAction.report.projectName}
-          projectLat={activeCameraAction.report.projectLatitude}
-          projectLng={activeCameraAction.report.projectLongitude}
-          projectRadius={activeCameraAction.report.projectRadius}
+          projectLat={resolveAttendanceAnchor(activeCameraAction.report).latitude}
+          projectLng={resolveAttendanceAnchor(activeCameraAction.report).longitude}
+          projectRadius={resolveAttendanceAnchor(activeCameraAction.report).radius}
+          provisionalPin={resolveAttendanceAnchor(activeCameraAction.report).provisional}
           executorName={user.name}
           onCaptureComplete={handleCaptureComplete}
-          onClose={() => setActiveCameraAction(null)}
+          onClose={() => {
+            setActiveCameraAction(null);
+          }}
         />
       )}
 
-      {checkoutEvidence && (
+      {checkoutHandoff?.stage === 'PIC' && !activeCameraAction && (
         <CustomerReviewFormModal
-          initialName={clientPrefill?.customerName || checkoutEvidence.report.customerName || ''}
-          initialRole={clientPrefill?.customerRole || 'PIC Utama'}
-          initialPhone={clientPrefill?.customerPhone || checkoutEvidence.report.customerPhone || ''}
-          projectName={checkoutEvidence.report.projectName}
+          key={checkoutHandoff.report.id}
+          initialName={checkoutHandoff.prefill.customerName || checkoutHandoff.report.customerName || ''}
+          initialRole={checkoutHandoff.prefill.customerRole || 'PIC Utama'}
+          initialPhone={checkoutHandoff.prefill.customerPhone || checkoutHandoff.report.customerPhone || ''}
+          projectName={checkoutHandoff.report.projectName}
           onClose={() => {
-            setCheckoutEvidence(null);
-            setPage('worksheet');
+            pendingCheckoutRef.current = null;
+            setCheckoutHandoff(null);
           }}
           onSubmit={handleCustomerReviewSubmit}
         />
       )}
 
-      {showCreateProject && (
-        <CreateProjectModal onClose={() => setShowCreateProject(false)} onSubmit={handleCreateProjectSubmit} />
+      {checkoutHandoff?.stage === 'CHECKOUT' && !activeCameraAction && (
+        <CheckoutHandoffModal
+          isOnline={isOnline}
+          onCapture={handleOpenCheckoutCamera}
+          onReturn={handleReturnToWorksheet}
+        />
       )}
-      {viewingPhoto && <PhotoViewerModal photo={viewingPhoto} onClose={() => setViewingPhoto(null)} />}
-      {showChangePassword && <ChangePasswordModal onClose={() => setShowChangePassword(false)} />}
 
-      {showGpsPrompt && gpsPermissionStatus !== 'granted' && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setShowGpsPrompt(false)}
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-[#233144]/60 backdrop-blur-xs p-4"
-        >
-          <div
-            onClick={e => e.stopPropagation()}
-            className="bg-[var(--tl-card)] rounded-3xl p-5 max-w-sm w-full shadow-2xl"
+      <AnimatePresence>
+        {showCreateProject && (
+          <CreateProjectModal
+            key="create-project-modal"
+            onClose={() => setShowCreateProject(false)}
+            onSubmit={handleCreateProjectSubmit}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {viewingPhoto && (
+          <PhotoViewerModal
+            key="photo-viewer-modal"
+            photo={viewingPhoto}
+            onClose={() => setViewingPhoto(null)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showChangePassword && (
+          <motion.div
+            key="change-password-wrapper"
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
           >
-            <div className="w-11 h-11 bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] rounded-2xl flex items-center justify-center mb-3.5 mx-auto">
-              <MapPin size={22} />
-            </div>
-            <h3 className="text-[15px] font-bold text-center text-[var(--tl-text)] mb-1.5">Izinkan Akses GPS</h3>
-            <p className="text-[12px] text-[var(--tl-text-variant)] text-center mb-5 leading-relaxed">
-              Digunakan untuk memvalidasi lokasi saat Check-in pekerjaan di lapangan.
-            </p>
-            <div className="space-y-2">
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.geolocation.getCurrentPosition(
-                    () => {
-                      setShowGpsPrompt(false);
-                      trackLocation();
-                    },
-                    () => setShowGpsPrompt(false),
-                    { enableHighAccuracy: true, timeout: 10000 }
-                  );
-                }}
-                className="w-full min-h-[44px] bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] font-semibold rounded-xl text-[12.5px] cursor-pointer"
-              >
-                Izinkan GPS
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowGpsPrompt(false)}
-                className="w-full min-h-[42px] bg-[var(--tl-low)] text-[var(--tl-text)] font-semibold rounded-xl text-[12px] cursor-pointer"
-              >
-                Nanti Saja
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+            <ChangePasswordModal onClose={() => setShowChangePassword(false)} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showGpsPrompt && gpsPermissionStatus !== 'granted' && (
+          <motion.div
+            key="gps-permission-modal"
+            role="dialog"
+            aria-modal="true"
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="initial"
+            animate="animate"
+            exit="exit"
+            onClick={() => setShowGpsPrompt(false)}
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-[#233144]/60 backdrop-blur-xs p-4"
+          >
+            <motion.div
+              variants={MODAL_PANEL_VARIANTS}
+              initial="initial"
+              animate="animate"
+              exit="exit"
+              onClick={e => e.stopPropagation()}
+              className="bg-[var(--tl-card)] rounded-3xl p-5 max-w-sm w-full shadow-2xl"
+            >
+              <div className="w-11 h-11 bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] rounded-2xl flex items-center justify-center mb-3.5 mx-auto">
+                <MapPin size={22} />
+              </div>
+              <h3 className="text-[15px] font-bold text-center text-[var(--tl-text)] mb-1.5">Izinkan Akses GPS</h3>
+              <p className="text-[12px] text-[var(--tl-text-variant)] text-center mb-5 leading-relaxed">
+                Digunakan untuk memvalidasi lokasi saat Check-in pekerjaan di lapangan.
+              </p>
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.geolocation.getCurrentPosition(
+                      () => {
+                        setShowGpsPrompt(false);
+                        trackLocation();
+                      },
+                      () => setShowGpsPrompt(false),
+                      { enableHighAccuracy: true, timeout: 10000 }
+                    );
+                  }}
+                  className="w-full min-h-[44px] bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] font-semibold rounded-xl text-[12.5px] cursor-pointer"
+                >
+                  Izinkan GPS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowGpsPrompt(false)}
+                  className="w-full min-h-[42px] bg-[var(--tl-low)] text-[var(--tl-text)] font-semibold rounded-xl text-[12px] cursor-pointer"
+                >
+                  Nanti Saja
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <ConfirmActionModal request={confirmRequest} onClose={closeConfirm} />
       <TechnicianSpotlightGuide
         mode={guideMode}
+        currentPage={page}
+        onNavigatePage={nextPage => {
+          setSelectedProjectDetailId(null);
+          setIsViewingHistoryDetail(false);
+          navigateTo(nextPage as TechPage, { reset: true });
+        }}
         onAcceptTour={handleStartSpotlightTour}
         onDismiss={handleDismissGuide}
         onComplete={handleCompleteGuide}

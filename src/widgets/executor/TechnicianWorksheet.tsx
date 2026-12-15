@@ -1,5 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { reportFailure } from '@/shared/utils/fieldworkDiagnostics';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Bug,
@@ -10,11 +12,15 @@ import {
   ChevronUp,
   Clock,
   Eraser,
+  HelpCircle,
+  Loader2,
+  LocateFixed,
   Lock,
   MapPin,
   Minus,
   PenTool,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Star,
@@ -28,23 +34,37 @@ import {
   PhotoTag,
   WorkReport,
 } from '@/entities/types';
+import { useAuthStore } from '@/app/store/authStore';
+import { technicianDraftKey, technicianScope, sameTechnicianScope, type TechnicianScope, OFFLINE_TREATMENT_ERROR } from '@/shared/utils/offlineQueuePolicy';
 import { TreatmentInput, MAX_PHOTOS_PER_REPORT } from '@/shared/api/workReports';
-import { serializePestFindingsToNotes, parsePestFindingsFromNotes } from '@/shared/lib/permenkesRecapEngine';
+import { parsePestFindingsFromNotes } from '@/shared/lib/permenkesRecapEngine';
 import { AuthedImage } from '../common/AuthedImage';
 import {
-  formatWoCode,
+  formatTimeWib,
+  formatTaskDisplayCode,
   getInitials,
-  getTechSigStorageKey,
-  getTechSigTimeStorageKey,
   isTermiteService,
+  resolveLockedWorksheetMode,
 } from './techLiteUtils';
 import { ConfirmActionModal, useConfirmAction } from './ConfirmActionModal';
+import { MIN_SIGNED_STROKE_PX, canOpenPicEvaluation } from './picReviewIntegrity';
+import { VoiceDictationButton } from './VoiceDictationButton';
+import {
+  formatAccuracyLabel,
+  formatWorkPointCoordinates,
+  mapGeolocationErrorToIndonesian,
+  WorkPointLocation,
+} from './workPointLocationUtils';
+import type { SyncConnectivityState } from './offlineSyncUtils';
+import { resolveAttendanceAnchor } from './fieldAttendanceUi';
+import { validateActualWorksheet, buildActualWorksheetSubmission, type FindingsMode, type OperationMode } from './worksheetDataIntegrity';
 
 export interface WorksheetClientPrefill {
   customerName: string;
   customerRole: string;
   customerPhone: string;
   technicianSignature: string;
+  monitoringNotes?: string;
 }
 
 interface TechnicianWorksheetProps {
@@ -53,7 +73,12 @@ interface TechnicianWorksheetProps {
   technicianName: string;
   technicianNip?: string | null;
   isOnline?: boolean;
+  syncState?: SyncConnectivityState;
+  pendingCount?: number;
+  isSyncing?: boolean;
+  onManualSync?: () => void;
   onBack: () => void;
+  onOpenGuide?: () => void;
   onCapturePhoto: (tag: PhotoTag) => void;
   onViewPhoto: (photo: DocumentationPhoto) => void;
   onSaveTreatment: (input: TreatmentInput) => Promise<void>;
@@ -64,10 +89,11 @@ interface TermiteSpeciesEntry {
   id: string;
   name: string;
   selected: boolean;
+  quantity: number;
   hasNest: boolean;
   hasMudTube: boolean;
-  severity: 'Ringan' | 'Sedang' | 'Kritis';
-  colonyEstimate: '< 500' | '1rb - 3rb' | '> 5.000';
+  severity: '' | 'Ringan' | 'Sedang' | 'Kritis';
+  colonyEstimate: '' | '< 500' | '1rb - 3rb' | '> 5.000';
   locationNote: string;
 }
 
@@ -82,6 +108,8 @@ interface PestControlEntry {
 
 interface WorksheetDraft {
   serviceMode: 'AR' | 'PCO';
+  findingsMode: FindingsMode;
+  operationMode: OperationMode;
   // Bagian 1 — Anti Rayap per-species cards
   termiteEntries: TermiteSpeciesEntry[];
   // Bagian 1 — Pest Control per-pest cards
@@ -103,6 +131,8 @@ interface WorksheetDraft {
   clientName: string;
   clientRole: string;
   clientPhone: string;
+  // Koordinat titik pengerjaan (GPS)
+  workPointLocation?: WorkPointLocation | null;
 }
 
 const DEFAULT_TERMITE_ENTRIES: TermiteSpeciesEntry[] = [
@@ -111,19 +141,21 @@ const DEFAULT_TERMITE_ENTRIES: TermiteSpeciesEntry[] = [
     name: 'Rayap Kayu Kering (Cryptotermes)',
     selected: false,
     hasNest: false,
+    quantity: 0,
     hasMudTube: false,
-    severity: 'Sedang',
-    colonyEstimate: '1rb - 3rb',
+    severity: '',
+    colonyEstimate: '',
     locationNote: '',
   },
   {
     id: 'ar-tanah',
     name: 'Rayap Tanah (Coptotermes formosanus)',
-    selected: true,
+    selected: false,
     hasNest: false,
-    hasMudTube: true,
-    severity: 'Sedang',
-    colonyEstimate: '1rb - 3rb',
+    quantity: 0,
+    hasMudTube: false,
+    severity: '',
+    colonyEstimate: '',
     locationNote: '',
   },
 ];
@@ -132,33 +164,33 @@ const DEFAULT_PEST_ENTRIES: PestControlEntry[] = [
   {
     id: 'pco-kecoa',
     name: 'Kecoa Jerman',
-    selected: true,
-    quantity: 3,
-    conditions: ['Hidup'],
+    selected: false,
+    quantity: 0,
+    conditions: [],
     locationNote: '',
   },
   {
     id: 'pco-tikus',
     name: 'Tikus Got / Atap',
     selected: false,
-    quantity: 1,
-    conditions: ['Telur/Jejak'],
+    quantity: 0,
+    conditions: [],
     locationNote: '',
   },
   {
     id: 'pco-semut',
     name: 'Semut Api / Merah',
     selected: false,
-    quantity: 5,
-    conditions: ['Hidup'],
+    quantity: 0,
+    conditions: [],
     locationNote: '',
   },
   {
     id: 'pco-lalat-nyamuk',
     name: 'Lalat & Nyamuk',
     selected: false,
-    quantity: 5,
-    conditions: ['Hidup'],
+    quantity: 0,
+    conditions: [],
     locationNote: '',
   },
 ];
@@ -242,74 +274,100 @@ const CLIENT_ROLES = ['PIC Utama', 'Supervisor GA', 'Pengelola Gedung', 'Pemilik
 
 function buildDefaultDraft(report: WorkReport): WorksheetDraft {
   const isTermite = isTermiteService(report.serviceType);
-  const parsed = parsePestFindingsFromNotes(report.treatmentRecord?.technicianNotes);
-
-  const pestEntries = DEFAULT_PEST_ENTRIES.map(entry => ({ ...entry, conditions: [...entry.conditions] }));
-  if (!isTermite && parsed.findings.length > 0) {
-    pestEntries.forEach(p => {
-      const match = parsed.findings.find(f =>
-        f.pestName.toLowerCase().includes(p.name.split(' ')[0].toLowerCase())
-      );
-      if (match) {
-        p.selected = true;
-        p.quantity = Math.max(1, match.quantity || 1);
-      }
-    });
-  }
-
-  let existingTechSig = '';
-  try {
-    existingTechSig = localStorage.getItem(getTechSigStorageKey(report.id)) || '';
-  } catch {
-    // ignore
-  }
-
+  const existing = report.treatmentRecord;
+  const parsed = parsePestFindingsFromNotes(existing?.technicianNotes || report.notes);
+  const termiteEntries = DEFAULT_TERMITE_ENTRIES.map(e => ({ ...e }));
+  const pestEntries = DEFAULT_PEST_ENTRIES.map(e => ({ ...e, conditions: [...e.conditions] }));
+  // Restore server-recorded findings (including custom species) without inventing quantities.
+  parsed.findings.forEach((f, index) => {
+    if (isTermite) {
+      const found = termiteEntries.find(entry => entry.name.toLowerCase() === f.pestName.toLowerCase());
+      const actual: TermiteSpeciesEntry = {
+        id: found?.id || `ar-existing-${index}`, name: f.pestName, quantity: f.quantity, selected: true,
+        hasNest: f.notes.includes('Sarang Terdeteksi'), hasMudTube: f.notes.includes('Jalur Mud Tube'),
+        severity: (['Ringan', 'Sedang', 'Kritis'] as const).find(level => f.notes.includes(`Keparahan: ${level}`)) || '',
+        colonyEstimate: (['< 500', '1rb - 3rb', '> 5.000'] as const).find(est => f.notes.includes(`Koloni: ${est}`)) || '',
+        locationNote: f.location,
+      };
+      if (found) Object.assign(found, actual); else termiteEntries.push(actual);
+    } else {
+      const found = pestEntries.find(entry => entry.name.toLowerCase() === f.pestName.toLowerCase());
+      const actual: PestControlEntry = {
+        id: found?.id || `pco-existing-${index}`, name: f.pestName, quantity: f.quantity, selected: true,
+        conditions: PEST_CONDITION_OPTIONS.filter(condition => f.notes.includes(condition)), locationNote: f.location,
+      };
+      if (found) Object.assign(found, actual); else pestEntries.push(actual);
+    }
+  });
+  const existingMethod = existing && TREATMENT_METHODS.find(method => method.apiMethod === existing.applicationMethod && (method.mode === 'BOTH' || method.mode === (isTermite ? 'AR' : 'PCO')));
   return {
     serviceMode: isTermite ? 'AR' : 'PCO',
-    termiteEntries: DEFAULT_TERMITE_ENTRIES.map(e => ({ ...e })),
+    findingsMode: parsed.findings.length ? 'FOUND' : 'UNSET',
+    operationMode: existing ? 'TREATMENT' : 'UNSET',
+    termiteEntries,
     pestEntries,
-    methods: isTermite ? ['Injeksi Termitisida Cair'] : ['Spraying Residual'],
+    methods: existingMethod ? [existingMethod.label] : [],
     customMethods: [],
-    chemicalName: report.treatmentRecord?.chemicalName || (isTermite ? 'Premise 200 SL' : 'Cypergard 100 EC'),
-    dosage: report.treatmentRecord?.dosage || (isTermite ? '2.5 ml / L Air' : '10 ml / L Air'),
-    treatmentAreaSqm: report.treatmentRecord?.treatmentAreaSqm
-      ? String(report.treatmentRecord.treatmentAreaSqm)
-      : '120',
-    selectedAreas: isTermite
-      ? ['Basement & Pondasi', 'Ruang Arsip & Dokumen']
-      : ['Pantry / Dapur', 'Perimeter Luar'],
+    chemicalName: existing?.chemicalName || '',
+    dosage: existing?.dosage || '',
+    treatmentAreaSqm: existing?.treatmentAreaSqm != null ? String(existing.treatmentAreaSqm) : '',
+    selectedAreas: [],
     priorityAreas: [],
     customAreas: [],
     recommendations: parsed.cleanNotes || '',
-    technicianSignature: existingTechSig,
+    technicianSignature: '',
     clientName: report.customerName || '',
     clientRole: 'PIC Utama',
     clientPhone: report.customerPhone || '',
+    workPointLocation: null,
   };
 }
 
-export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
+export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = (props) => {
+  const user = useAuthStore(state => state.user);
+  const loading = useAuthStore(state => state.loading);
+  const scope = loading ? null : technicianScope(user);
+  if (!scope) return null;
+  return <ScopedTechnicianWorksheet key={technicianDraftKey(scope.ownerUid, scope.companyId, props.report.id)} {...props} scope={scope} />;
+};
+
+const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: TechnicianScope }> = ({
+  scope,
   report,
   elapsedTime,
   technicianName,
   technicianNip,
   isOnline = true,
+  syncState,
+  pendingCount = 0,
+  isSyncing = false,
+  onManualSync,
   onBack,
+  onOpenGuide,
   onCapturePhoto,
   onViewPhoto,
   onSaveTreatment,
   onProceedToClientSign,
 }) => {
-  const draftKey = `fw_tech_draft_${report.id}`;
+  const effectiveSyncState: SyncConnectivityState =
+    syncState ?? (!isOnline ? 'offline' : isSyncing ? 'syncing' : pendingCount > 0 ? 'unstable' : 'online');
+  const draftKey = technicianDraftKey(scope.ownerUid, scope.companyId, report.id);
+  const lockedServiceMode = resolveLockedWorksheetMode(report.serviceType);
 
   const [draft, setDraft] = useState<WorksheetDraft>(() => {
     try {
       const saved = localStorage.getItem(draftKey);
       if (saved) {
         const parsed = JSON.parse(saved);
-        // Guard against legacy draft schema from previous stepper version
+        // Guard against legacy draft schema and always enforce the task's locked service mode
         if (Array.isArray(parsed.termiteEntries) && Array.isArray(parsed.pestEntries)) {
-          return { ...buildDefaultDraft(report), ...parsed };
+          return {
+            ...buildDefaultDraft(report),
+            ...Object.fromEntries(Object.entries(parsed).filter(([key]) => key in buildDefaultDraft(report))),
+            serviceMode: lockedServiceMode,
+            technicianSignature: '',
+            workPointLocation: null,
+          };
         }
       }
     } catch {
@@ -324,19 +382,44 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
   const [newAreaInput, setNewAreaInput] = useState('');
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const proceedLock = useRef(false);
+  const dictationActiveRef = useRef(false);
+  const [dictationActive, setDictationActive] = useState(false);
+  const handleDictationActivity = useCallback((active: boolean) => {
+    dictationActiveRef.current = active;
+    setDictationActive(active);
+  }, []);
+  const [isCapturingLocation, setIsCapturingLocation] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
   const [validationMsg, setValidationMsg] = useState<string | null>(null);
+  const [draftSaved, setDraftSaved] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const sessionCurrent = () => {
+    const state = useAuthStore.getState();
+    return mounted.current && !state.loading && sameTechnicianScope(scope, technicianScope(state.user));
+  };
   const { confirmRequest, confirmAction, closeConfirm } = useConfirmAction();
 
   // Live signature canvas (Tahap 1 — Teknisi Utama)
   const techCanvasRef = useRef<HTMLCanvasElement>(null);
-  const [isDrawingTech, setIsDrawingTech] = useState(false);
+  const techDrawingRef = useRef(false);
+  const techStrokeRef = useRef(0);
+  const techPreviousPoint = useRef<{ x: number; y: number } | null>(null);
 
   // Autosave draft locally for offline resilience
   useEffect(() => {
+    if (!sessionCurrent()) return;
     try {
-      localStorage.setItem(draftKey, JSON.stringify(draft));
+      // No signature, geolocation, customer review or field evidence persisted.
+      const { technicianSignature: _signature, workPointLocation: _gps, ...form } = draft;
+      localStorage.setItem(draftKey, JSON.stringify(form));
+      setDraftSaved(true);
     } catch {
-      // ignore quota errors
+      setDraftSaved(false);
     }
   }, [draft, draftKey]);
 
@@ -366,13 +449,16 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
     }
   }, []);
 
-  const isTermite = draft.serviceMode === 'AR';
-  const woCode = formatWoCode(report.id);
+  const isTermite = lockedServiceMode === 'AR';
+  const woCode = formatTaskDisplayCode(report.id);
+  const provisionalPin = resolveAttendanceAnchor(report).provisional;
+  const requiresLocationReview = provisionalPin || report.checkInValid === false;
   const progressPhotos = report.photos.filter(p => p.photoType === 'PROGRESS');
   const totalPhotos = report.photos.length;
   const canTakeMoreProgress = totalPhotos < MAX_PHOTOS_PER_REPORT && progressPhotos.length < 4;
 
   const updateDraft = <K extends keyof WorksheetDraft>(key: K, value: WorksheetDraft[K]) => {
+    if (key === 'serviceMode') return;
     setValidationMsg(null);
     setDraft(prev => ({ ...prev, [key]: value }));
   };
@@ -390,8 +476,9 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
   const startTechSign = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const ctx = techCanvasRef.current?.getContext('2d');
     if (!ctx) return;
-    setIsDrawingTech(true);
+    techDrawingRef.current = true;
     const { x, y } = getCanvasPos(e);
+    techPreviousPoint.current = { x, y };
     ctx.beginPath();
     ctx.moveTo(x, y);
     ctx.lineTo(x, y);
@@ -400,32 +487,28 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
   };
 
   const drawTechSign = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDrawingTech) return;
+    if (!techDrawingRef.current) return;
     const ctx = techCanvasRef.current?.getContext('2d');
     if (!ctx) return;
     const { x, y } = getCanvasPos(e);
+    const previous = techPreviousPoint.current;
+    if (previous) techStrokeRef.current += Math.hypot(x - previous.x, y - previous.y);
+    techPreviousPoint.current = { x, y };
     ctx.lineTo(x, y);
     ctx.stroke();
   };
 
   const endTechSign = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDrawingTech) return;
-    setIsDrawingTech(false);
+    if (!techDrawingRef.current) return;
+    techDrawingRef.current = false;
+    techPreviousPoint.current = null;
     try {
       (e.target as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
       // ignore
     }
     const sigUrl = techCanvasRef.current?.toDataURL('image/png') || '';
-    if (sigUrl) {
-      updateDraft('technicianSignature', sigUrl);
-      try {
-        localStorage.setItem(getTechSigStorageKey(report.id), sigUrl);
-        localStorage.setItem(getTechSigTimeStorageKey(report.id), new Date().toISOString());
-      } catch {
-        // ignore storage quota errors
-      }
-    }
+    updateDraft('technicianSignature', techStrokeRef.current >= MIN_SIGNED_STROKE_PX ? sigUrl : '');
   };
 
   const clearTechSign = () => {
@@ -434,12 +517,10 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
     if (!canvas || !ctx) return;
     const dpr = window.devicePixelRatio || 1;
     ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+    techStrokeRef.current = 0;
+    techPreviousPoint.current = null;
+    techDrawingRef.current = false;
     updateDraft('technicianSignature', '');
-    try {
-      localStorage.removeItem(getTechSigStorageKey(report.id));
-    } catch {
-      // ignore
-    }
   };
 
   const handleRequestClearTechSign = () => {
@@ -459,31 +540,14 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
       tone: 'warning',
       title: 'Keluar dari Form Laporan?',
       description:
-        'Perubahan form Anda sudah tersimpan otomatis sebagai draf di perangkat ini dan dapat dilanjutkan kembali kapan saja.',
+        draftSaved ? 'Isian formulir tersimpan sebagai draf lokal untuk akun ini, tetapi belum terkirim. Tanda tangan dan GPS perlu diisi ulang.' : 'Draf belum dapat disimpan pada perangkat. Perubahan bisa hilang bila Anda keluar.',
       details: [
-        { label: 'Nomor WO', value: woCode },
+        { label: 'Nomor Tugas', value: woCode },
         { label: 'Lokasi', value: report.projectName },
       ],
       confirmLabel: 'Ya, Keluar',
       cancelLabel: 'Tetap di Form',
       onConfirm: onBack,
-    });
-  };
-
-  const handleRequestSwitchServiceMode = (targetMode: 'AR' | 'PCO') => {
-    if (targetMode === draft.serviceMode) return;
-    confirmAction({
-      tone: 'warning',
-      title: 'Ganti Jenis Layanan Laporan?',
-      description:
-        'Daftar temuan hama, metode treatment, dan saran akan menyesuaikan jenis layanan yang dipilih.',
-      details: [
-        { label: 'Mode Saat Ini', value: draft.serviceMode === 'AR' ? 'Anti Rayap' : 'Pest Control' },
-        { label: 'Mode Baru', value: targetMode === 'AR' ? 'Anti Rayap' : 'Pest Control' },
-      ],
-      confirmLabel: 'Ya, Ganti Mode',
-      cancelLabel: 'Batal',
-      onConfirm: () => updateDraft('serviceMode', targetMode),
     });
   };
 
@@ -503,143 +567,130 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
     });
   };
 
-  // Build TreatmentInput payload compatible with Permenkes Recap & PDF export
-  const buildTreatmentPayload = (): TreatmentInput => {
-    const allMethods = [...draft.methods, ...draft.customMethods];
-    const primaryMethodConfig = TREATMENT_METHODS.find(m => allMethods.includes(m.label));
-    const apiMethod: ApplicationMethod =
-      primaryMethodConfig?.apiMethod || (isTermite ? 'DRILLING' : 'SPRAYING');
-
-    const areaList = draft.selectedAreas.map(a =>
-      draft.priorityAreas.includes(a) ? `${a} (Prioritas)` : a
-    );
-    const areaSummary = areaList.join(', ') || (isTermite ? 'Area Pondasi & Kusen' : 'Area Operasional');
-
-    const findings = isTermite
-      ? draft.termiteEntries
-          .filter(sp => sp.selected)
-          .map(sp => {
-            const flags = [
-              sp.hasNest ? 'Sarang Terdeteksi' : '',
-              sp.hasMudTube ? 'Jalur Mud Tube' : '',
-            ]
-              .filter(Boolean)
-              .join(', ');
-            return {
-              pestName: sp.name,
-              quantity: 1,
-              treatmentMethod: allMethods.join(', ') || 'Injeksi Termitisida Cair',
-              location: sp.locationNote.trim() || areaSummary,
-              notes: `[Keparahan: ${sp.severity} | Koloni: ${sp.colonyEstimate}${flags ? ` | ${flags}` : ''}]`,
-            };
-          })
-      : draft.pestEntries
-          .filter(p => p.selected && p.quantity > 0)
-          .map(p => ({
-            pestName: p.name,
-            quantity: p.quantity,
-            treatmentMethod: allMethods.join(', ') || 'Spraying Residual',
-            location: p.locationNote.trim() || areaSummary,
-            notes: `Ditemukan ${p.quantity} titik/ekor${
-              p.conditions.length > 0 ? ` (${p.conditions.join(', ')})` : ''
-            }`,
-          }));
-
-    const safeFindings =
-      findings.length > 0
-        ? findings
-        : [
-            {
-              pestName: isTermite ? 'Inspeksi Pencegahan Rayap' : 'Monitoring Hama Umum',
-              quantity: 1,
-              treatmentMethod: allMethods.join(', ') || 'Preventif',
-              location: areaSummary,
-              notes: 'Kondisi terkendali / preventif',
-            },
-          ];
-
-    const compiledNotes = [
-      `Area: ${areaSummary}.`,
-      allMethods.length > 0 ? `Metode: ${allMethods.join(', ')}.` : '',
-      draft.recommendations.trim() ? `Saran: ${draft.recommendations.trim()}` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
-
-    return {
-      applicationMethod: apiMethod,
-      chemicalName: draft.chemicalName.trim() || (isTermite ? 'Premise 200 SL' : 'Cypergard 100 EC'),
-      dosage: draft.dosage.trim() || (isTermite ? '2.5 ml / L Air' : '10 ml / L Air'),
-      treatmentAreaSqm: Number(draft.treatmentAreaSqm) || 120,
-      // CRITICAL: cleanNotes is 1st parameter, findings is 2nd parameter
-      technicianNotes: serializePestFindingsToNotes(compiledNotes, safeFindings),
-    };
-  };
-
   const executeProceed = async () => {
+    if (!sessionCurrent() || proceedLock.current) return;
+    if (dictationActiveRef.current) {
+      setValidationMsg('Lepas tombol bicara dan tunggu hingga dikte selesai.');
+      return;
+    }
+    if (!isOnline || !navigator.onLine) {
+      setValidationMsg(OFFLINE_TREATMENT_ERROR);
+      return;
+    }
+    proceedLock.current = true;
     setIsSaving(true);
     try {
-      await onSaveTreatment(buildTreatmentPayload());
-    } catch {
-      // Offline queue handled upstream
+      const submission = buildActualWorksheetSubmission(draft, TREATMENT_METHODS, Boolean(report.treatmentRecord));
+      if (submission.treatment) await onSaveTreatment(submission.treatment);
+      if (!sessionCurrent()) return;
+      onProceedToClientSign({
+        customerName: draft.clientName.trim(),
+        customerRole: draft.clientRole.trim() || 'PIC Utama',
+        customerPhone: draft.clientPhone.trim(),
+        technicianSignature: draft.technicianSignature,
+        monitoringNotes: submission.monitoringNotes,
+      });
+    } catch (err) {
+      if (sessionCurrent()) setValidationMsg(
+        reportFailure('WORKSHEET_SUBMIT',err,'Laporan belum dapat dipastikan tersimpan. Periksa status tugas sebelum mencoba kembali.').message
+      );
+      return;
     } finally {
-      setIsSaving(false);
+      proceedLock.current = false;
+      if (sessionCurrent()) setIsSaving(false);
+    }
+  };
+
+  const handleSaveCurrentLocation = () => {
+    setLocationError(null);
+    if (!sessionCurrent()) return;
+    if (!isOnline || !navigator.onLine) {
+      setLocationError('Pengambilan GPS memerlukan internet.');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setLocationError('Browser ini tidak mendukung fitur GPS lokasi.');
+      return;
     }
 
-    try {
-      localStorage.setItem(getTechSigStorageKey(report.id), draft.technicianSignature);
-      localStorage.setItem(getTechSigTimeStorageKey(report.id), new Date().toISOString());
-    } catch {
-      // ignore
-    }
-
-    onProceedToClientSign({
-      customerName: draft.clientName.trim(),
-      customerRole: draft.clientRole.trim() || 'PIC Utama',
-      customerPhone: draft.clientPhone.trim(),
-      technicianSignature: draft.technicianSignature,
-    });
+    setIsCapturingLocation(true);
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        if (!sessionCurrent()) return;
+        if (!navigator.onLine) {
+          setLocationError('Koneksi terputus. Ambil ulang GPS saat online.');
+          setIsCapturingLocation(false);
+          return;
+        }
+        const captured: WorkPointLocation = {
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null,
+          capturedAt: new Date().toISOString(),
+          source: 'MANUAL_GPS',
+        };
+        updateDraft('workPointLocation', captured);
+        setIsCapturingLocation(false);
+      },
+      err => {
+        if (!sessionCurrent()) return;
+        setLocationError(mapGeolocationErrorToIndonesian(err?.code));
+        setIsCapturingLocation(false);
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 12000,
+        maximumAge: 0,
+      }
+    );
   };
 
   const handleProceed = () => {
+    if (!sessionCurrent() || proceedLock.current) return;
+    if (dictationActiveRef.current) {
+      setValidationMsg('Lepas tombol bicara dan tunggu hingga dikte selesai.');
+      return;
+    }
+    if (!isOnline || !navigator.onLine) {
+      setValidationMsg(OFFLINE_TREATMENT_ERROR);
+      return;
+    }
     setValidationMsg(null);
+    const validation = validateActualWorksheet(draft, TREATMENT_METHODS, Boolean(report.treatmentRecord));
+    if (validation) {
+      setValidationMsg(validation);
+      if (draft.operationMode === 'TREATMENT') setShowTechDetails(true);
+      return;
+    }
     const allMethods = [...draft.methods, ...draft.customMethods];
-    if (allMethods.length === 0) {
-      setValidationMsg('Pilih minimal 1 tindakan treatment pada Bagian 2.');
-      return;
-    }
-    if (draft.selectedAreas.length === 0) {
-      setValidationMsg('Pilih minimal 1 area pengerjaan pada Bagian 3.');
-      return;
-    }
-    if (!draft.technicianSignature) {
-      setValidationMsg('Bubuhkan tanda tangan teknisi terlebih dahulu pada Bagian 5 (Tahap 1).');
+    if (!canOpenPicEvaluation(technicianName, techStrokeRef.current, draft.technicianSignature)) {
+      setValidationMsg('Isi tanda tangan teknisi terlebih dahulu.');
       return;
     }
     if (!draft.clientName.trim()) {
-      setValidationMsg('Isi nama perwakilan customer / PIC pada Bagian 5 (Tahap 2).');
+      setValidationMsg('Isi nama perwakilan pelanggan (PIC).');
       return;
     }
 
     confirmAction({
       tone: 'primary',
-      title: 'Simpan & Lanjut ke Customer?',
+      title: 'Simpan dan lanjutkan?',
       description:
-        'Data temuan, metode treatment, dan area tindakan akan disimpan. Setelah ini Anda akan mengambil foto akhir dan menyerahkan layar ke customer untuk tanda tangan.',
+        draft.operationMode === 'MONITORING' ? 'Laporan monitoring tanpa tindakan dikirim saat check-out dan perlu ditinjau Admin. Minta tanda tangan pelanggan terlebih dahulu.' : 'Periksa kembali data laporan sebelum meminta tanda tangan pelanggan.',
       details: [
         { label: 'Layanan', value: isTermite ? 'Anti Rayap' : 'Pest Control' },
-        { label: 'Metode Treatment', value: `${allMethods.length} tindakan` },
+        { label: 'Pekerjaan', value: draft.operationMode === 'MONITORING' ? 'Monitoring saja' : `${allMethods.length} tindakan` },
         { label: 'Area Tindakan', value: `${draft.selectedAreas.length} area` },
         { label: 'Penerima / PIC', value: `${draft.clientName.trim()} (${draft.clientRole.trim() || 'PIC Utama'})` },
       ],
-      confirmLabel: 'Ya, Simpan & Lanjut',
-      cancelLabel: 'Periksa Lagi',
+      confirmLabel: 'Simpan dan Lanjut',
+      cancelLabel: 'Periksa Kembali',
       onConfirm: executeProceed,
     });
   };
 
   const availableMethods = TREATMENT_METHODS.filter(
-    m => m.mode === 'BOTH' || m.mode === draft.serviceMode
+    m => m.mode === 'BOTH' || m.mode === lockedServiceMode
   );
   const suggestionChips = isTermite ? RECOMMENDATION_CHIPS_AR : RECOMMENDATION_CHIPS_PCO;
 
@@ -685,93 +736,258 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <span className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold tabular-nums text-[var(--tl-text)]">
+          {onOpenGuide && (
+            <button
+              type="button"
+              data-testid="worksheet-open-guide-btn"
+              onClick={onOpenGuide}
+              aria-label="Panduan Form Laporan"
+              title="Panduan Form Laporan"
+              className="w-8 h-8 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+            >
+              <HelpCircle size={15} />
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1 text-[11.5px] font-mono font-semibold tabular-nums text-[var(--tl-text)]">
             <Clock size={12} className="text-[var(--tl-secondary)]" />
             <span>{elapsedTime}</span>
           </span>
           <span
-            aria-label={isOnline ? 'Status Online' : 'Status Offline'}
-            className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-rose-500'}`}
-          />
+            data-testid="worksheet-sync-indicator"
+            data-sync-state={effectiveSyncState}
+            aria-label={
+              effectiveSyncState === 'offline'
+                ? 'Status Offline'
+                : effectiveSyncState === 'unstable'
+                  ? 'Koneksi Tidak Stabil'
+                  : effectiveSyncState === 'syncing'
+                    ? 'Menyinkronkan Data'
+                    : 'Status Online'
+            }
+            className={`inline-flex items-center gap-1 px-2 h-7 rounded-full border text-[11px] font-semibold whitespace-nowrap ${
+              effectiveSyncState === 'offline'
+                ? 'bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-300'
+                : effectiveSyncState === 'unstable'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300'
+                  : effectiveSyncState === 'syncing'
+                    ? 'bg-sky-500/12 border-sky-500/35 text-sky-700 dark:text-sky-300'
+                    : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-800 dark:text-emerald-300'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                effectiveSyncState === 'offline'
+                  ? 'bg-rose-500'
+                  : effectiveSyncState === 'unstable'
+                    ? 'bg-amber-500'
+                    : effectiveSyncState === 'syncing'
+                      ? 'bg-sky-500'
+                      : 'bg-emerald-500'
+              }`}
+            />
+            <span>
+              {effectiveSyncState === 'offline'
+                ? 'Offline'
+                : effectiveSyncState === 'unstable'
+                  ? 'Tidak Stabil'
+                  : effectiveSyncState === 'syncing'
+                    ? 'Sinkron...'
+                    : 'Online'}
+            </span>
+          </span>
         </div>
       </header>
 
+      {(effectiveSyncState === 'unstable' || effectiveSyncState === 'offline') && (
+        <div
+          data-testid="worksheet-sync-banner"
+          className={`px-4 py-2 border-b flex items-center justify-between gap-2 text-[11.5px] ${
+            effectiveSyncState === 'offline'
+              ? 'bg-rose-500/10 border-rose-500/25 text-rose-900 dark:text-rose-200'
+              : 'bg-amber-500/12 border-amber-500/30 text-amber-950 dark:text-amber-200'
+          }`}
+        >
+          <span className="font-medium leading-snug min-w-0">
+            {effectiveSyncState === 'offline' ? 'Offline · ' : 'Koneksi tidak stabil · '}
+            {draftSaved
+              ? 'Draf formulir lokal belum terkirim. Foto, GPS dan pengiriman memerlukan internet.'
+              : 'Draf belum tersimpan. Jangan tutup form sebelum memeriksa koneksi.'}
+          </span>
+          {effectiveSyncState === 'unstable' && onManualSync && (
+            <button
+              type="button"
+              data-testid="worksheet-manual-sync-btn"
+              onClick={onManualSync}
+              disabled={isSyncing}
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[11px] font-semibold shrink-0 whitespace-nowrap active:scale-95 transition-transform cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
+              <span>Muat ulang</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {!draftSaved && (
+        <p role="status" className="px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
+          Draf belum tersimpan di perangkat. Pastikan isian dikirim saat online sebelum keluar.
+        </p>
+      )}
       <main className="flex-1 px-4 pt-3.5 pb-36 space-y-3.5">
         {validationMsg && (
           <div
             role="alert"
-            className="px-3.5 py-2.5 rounded-xl bg-[var(--tl-error-container)] text-[var(--tl-on-error-container)] text-[11.5px] font-semibold"
+            className="px-3.5 py-2.5 rounded-xl bg-[var(--tl-error-container)] text-[var(--tl-on-error-container)] text-[12px] font-semibold"
           >
             {validationMsg}
           </div>
         )}
 
         {/* ================================================================ */}
-        {/* TOP WORK ORDER CONTEXT CARD + 2-TAB SERVICE SWITCHER             */}
+        {/* TOP WORK ORDER CONTEXT CARD + LOCKED SERVICE BANNER              */}
         {/* ================================================================ */}
-        <section className="rounded-2xl bg-[var(--tl-card)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
-          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--tl-text-variant)]">
-            <span className="font-mono font-semibold text-[var(--tl-text)]">
+        <section className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--tl-border)] text-[11.5px] text-[var(--tl-text-variant)]">
+            <span className="font-mono font-bold text-[var(--tl-text)]">
               {woCode} · {(report.scheduledStartTime || '09.00').replace(':', '.')} WIB
             </span>
-            <span className="font-semibold text-[var(--tl-secondary)]">
+            <span className="font-bold text-[var(--tl-secondary)]">
               {isTermite ? 'Anti Rayap' : 'Pest Control'}
             </span>
           </div>
 
-          {/* 2-Tab Service Mode Switcher */}
+          {/* Locked Service Scope Indicator — strictly follows assigned task type */}
           <div
-            role="tablist"
-            aria-label="Jenis Layanan Laporan"
-            className="grid grid-cols-2 p-1 rounded-xl bg-[var(--tl-low)] gap-1"
+            data-testid="locked-service-banner"
+            data-tour="worksheet-locked"
+            className="rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] px-3 py-2.5 flex items-center justify-between gap-2.5"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={isTermite}
-              onClick={() => handleRequestSwitchServiceMode('AR')}
-              className={`min-h-[38px] rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-                isTermite
-                  ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)] shadow-xs'
-                  : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)]'
-              }`}
-            >
-              Anti Rayap
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!isTermite}
-              onClick={() => handleRequestSwitchServiceMode('PCO')}
-              className={`min-h-[38px] rounded-lg text-[12px] font-semibold transition-all cursor-pointer ${
-                !isTermite
-                  ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)] shadow-xs'
-                  : 'text-[var(--tl-text-variant)] hover:text-[var(--tl-text)]'
-              }`}
-            >
-              Pest Control
-            </button>
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] flex items-center justify-center shrink-0">
+                <Lock size={13} />
+              </div>
+              <div className="min-w-0">
+                <strong className="block text-[12.5px] font-bold text-[var(--tl-text)] truncate">
+                  {isTermite ? 'Form Khusus Anti Rayap' : 'Form Khusus Pest Control'}
+                </strong>
+                <span className="block text-[11px] text-[var(--tl-text-variant)] truncate">
+                  Terkunci otomatis sesuai jenis tugas
+                </span>
+              </div>
+            </div>
+            <span className="text-[11px] font-mono font-bold text-[var(--tl-secondary)] shrink-0">
+              {isTermite ? 'AR' : 'PCO'}
+            </span>
           </div>
 
           {/* Inset Client & Address Summary */}
-          <div className="rounded-xl bg-[var(--tl-low)] p-3 flex items-start gap-2.5">
+          <div className="rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] p-3 flex items-start gap-2.5">
             <MapPin size={15} className="text-[var(--tl-secondary)] shrink-0 mt-0.5" />
             <div className="min-w-0">
-              <strong className="block text-xs font-bold text-[var(--tl-text)] leading-snug">
+              <strong className="block text-[12.5px] font-bold text-[var(--tl-text)] leading-snug">
                 {report.projectName}
               </strong>
-              <p className="text-[11px] text-[var(--tl-text-variant)] mt-0.5 leading-snug">
+              <p className="text-[11.5px] text-[var(--tl-text-variant)] mt-0.5 leading-snug">
                 {report.clientName ? `${report.clientName} · ` : ''}
                 {report.projectAddress}
               </p>
             </div>
+          </div>
+
+          {requiresLocationReview && (
+            <div role="status" data-testid="worksheet-location-review" className="rounded-xl border border-amber-400/50 bg-amber-100 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 p-3 flex items-start gap-2">
+              <AlertTriangle size={17} aria-hidden="true" className="shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-xs">{provisionalPin ? 'Pin sementara · Wajib tinjauan Admin' : 'Check-in di luar radius / tidak tervalidasi'}</p>
+                <p className="text-[11px] mt-0.5">Pekerjaan boleh dilanjutkan. Bukti lokasi wajib ditinjau Admin saat laporan selesai.</p>
+              </div>
+            </div>
+          )}
+          {/* GPS Work-Point Tagging Control */}
+          <div
+            data-tour="worksheet-gps"
+            className="rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] p-3 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11.5px] font-semibold text-[var(--tl-text)]">
+                Koordinat Titik Pengerjaan
+              </span>
+              {draft.workPointLocation ? (
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--tl-secondary)]">
+                  <CheckCircle2 size={12} />
+                  <span>Pratinjau lokal</span>
+                </span>
+              ) : (
+                <span className="text-[10.5px] text-[var(--tl-text-variant)]">
+                  Belum dibaca
+                </span>
+              )}
+            </div>
+
+            {draft.workPointLocation && (
+              <div
+                data-testid="saved-workpoint-coords"
+                className="rounded-lg bg-[var(--tl-card)] px-2.5 py-2 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <span className="block font-mono text-[11.5px] font-semibold text-[var(--tl-text)] truncate">
+                    {formatWorkPointCoordinates(
+                      draft.workPointLocation.latitude,
+                      draft.workPointLocation.longitude
+                    )}
+                  </span>
+                  <span className="block text-[10.5px] text-[var(--tl-text-variant)] mt-0.5">
+                    {formatAccuracyLabel(draft.workPointLocation.accuracy)
+                      ? `Akurasi ${formatAccuracyLabel(draft.workPointLocation.accuracy)}`
+                      : 'GPS aktif'}
+                    {draft.workPointLocation.capturedAt
+                      ? ` · ${formatTimeWib(draft.workPointLocation.capturedAt)}`
+                      : ''}
+                  </span>
+                </div>
+                <MapPin size={14} className="text-[var(--tl-secondary)] shrink-0" />
+              </div>
+            )}
+
+            <p className="text-[10.5px] text-[var(--tl-text-variant)]">Pratinjau ini tidak mengubah pin proyek atau bukti check-in/check-out di server.</p>
+            {locationError && (
+              <p
+                role="alert"
+                className="text-[11px] font-medium text-[var(--tl-on-error-container)] bg-[var(--tl-error-container)] rounded-lg px-2.5 py-1.5"
+              >
+                {locationError}
+              </p>
+            )}
+
+            <button
+              type="button"
+              data-testid="save-current-location-btn"
+              onClick={handleSaveCurrentLocation}
+              disabled={isCapturingLocation || !isOnline}
+              className="w-full min-h-[40px] px-3 rounded-xl bg-[var(--tl-card)] hover:bg-[var(--tl-container)] text-[var(--tl-primary)] border border-[var(--tl-primary)]/15 text-[12px] font-semibold inline-flex items-center justify-center gap-2 transition-colors active:scale-[0.99] disabled:opacity-60 cursor-pointer"
+            >
+              {isCapturingLocation ? (
+                <>
+                  <Loader2 size={14} className="animate-spin" />
+                  <span>Mengambil Koordinat GPS...</span>
+                </>
+              ) : (
+                <>
+                  <LocateFixed size={14} />
+                  <span>Baca GPS untuk Pratinjau</span>
+                </>
+              )}
+            </button>
           </div>
         </section>
 
         {/* ================================================================ */}
         {/* BAGIAN 1 — DETAIL TEMUAN PER HAMA                                */}
         {/* ================================================================ */}
-        <section className="rounded-2xl bg-[var(--tl-card)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
+        <section
+          data-tour="worksheet-findings"
+          className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]"
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[10.5px] font-bold flex items-center justify-center shrink-0">
@@ -789,7 +1005,16 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
             <Bug size={15} className="text-[var(--tl-secondary)] shrink-0" />
           </div>
 
-          {isTermite ? (
+          <div className="grid grid-cols-2 gap-2" aria-label="Hasil inspeksi">
+            {([{ value: 'FOUND', label: 'Ada temuan' }, { value: 'NONE', label: 'Tidak ditemukan hama' }] as const).map(option => (
+              <button key={option.value} type="button" aria-pressed={draft.findingsMode === option.value}
+                onClick={() => updateDraft('findingsMode', option.value)}
+                className={`min-h-11 rounded-xl text-xs font-semibold px-2 border ${draft.findingsMode === option.value ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]' : 'bg-[var(--tl-low)] border-[var(--tl-border)] text-[var(--tl-text)]'}`}>
+                {option.label}
+              </button>
+            ))}
+          </div>
+          {draft.findingsMode === 'FOUND' && (isTermite ? (
             /* ANTI RAYAP — Per-Species Structured Cards */
             <div className="space-y-2.5">
               {draft.termiteEntries.map(sp => (
@@ -834,6 +1059,12 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
 
                   {sp.selected && (
                     <div className="space-y-3 pt-2 border-t border-[var(--tl-container)]">
+                      <label className="block text-[11px] font-semibold text-[var(--tl-text-variant)]">
+                        Jumlah titik temuan teramati
+                        <input type="number" min="1" step="1" value={sp.quantity || ''}
+                          onChange={e => updateDraft('termiteEntries', draft.termiteEntries.map(item => item.id === sp.id ? { ...item, quantity: Number(e.target.value) } : item))}
+                          className="mt-1 w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)]" />
+                      </label>
                       {/* Indicator Chips */}
                       <div className="flex flex-wrap gap-1.5">
                         <button
@@ -984,8 +1215,9 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                         selected: true,
                         hasNest: false,
                         hasMudTube: false,
-                        severity: 'Sedang',
-                        colonyEstimate: '1rb - 3rb',
+                        quantity: 0,
+                        severity: '',
+                        colonyEstimate: '',
                         locationNote: '',
                       },
                     ]);
@@ -1016,7 +1248,7 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                           'pestEntries',
                           draft.pestEntries.map(item =>
                             item.id === pest.id
-                              ? { ...item, selected: !item.selected, quantity: Math.max(1, item.quantity) }
+                              ? { ...item, selected: !item.selected, quantity: item.quantity }
                               : item
                           )
                         )
@@ -1052,7 +1284,7 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                               'pestEntries',
                               draft.pestEntries.map(item =>
                                 item.id === pest.id
-                                  ? { ...item, quantity: Math.max(1, item.quantity - 1) }
+                                  ? { ...item, quantity: Math.max(0, item.quantity - 1) }
                                   : item
                               )
                             )
@@ -1091,9 +1323,10 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                           Cepat:
                         </span>
                         {[
-                          { label: '1-5', val: 3 },
-                          { label: '6-15', val: 10 },
-                          { label: '>20', val: 25 },
+                          { label: '1', val: 1 },
+                          { label: '5', val: 5 },
+                          { label: '10', val: 10 },
+                          { label: '20', val: 20 },
                         ].map(preset => (
                           <button
                             key={preset.label}
@@ -1188,8 +1421,8 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                         id: `pco-custom-${Date.now()}`,
                         name: clean,
                         selected: true,
-                        quantity: 1,
-                        conditions: ['Hidup'],
+                        quantity: 0,
+                        conditions: [],
                         locationNote: '',
                       },
                     ]);
@@ -1202,13 +1435,13 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                 </button>
               </div>
             </div>
-          )}
+          ))}
         </section>
 
         {/* ================================================================ */}
         {/* BAGIAN 2 — TINDAKAN TREATMENT / METODE                           */}
         {/* ================================================================ */}
-        <section className="rounded-2xl bg-[var(--tl-card)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
+        <section className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[10.5px] font-bold flex items-center justify-center shrink-0">
@@ -1224,6 +1457,18 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
             <Wrench size={15} className="text-[var(--tl-secondary)] shrink-0" />
           </div>
 
+          <div className="grid grid-cols-2 gap-2" aria-label="Pekerjaan yang dilakukan">
+            {([{ value: 'MONITORING', label: 'Monitoring saja' }, { value: 'TREATMENT', label: 'Treatment' }] as const).map(option => (
+              <button key={option.value} type="button" aria-pressed={draft.operationMode === option.value}
+                disabled={option.value === 'MONITORING' && Boolean(report.treatmentRecord)}
+                onClick={() => updateDraft('operationMode', option.value)}
+                className={`min-h-11 rounded-xl text-xs font-semibold px-2 border disabled:opacity-50 ${draft.operationMode === option.value ? 'bg-[var(--tl-primary)] text-[var(--tl-on-primary)]' : 'bg-[var(--tl-low)] border-[var(--tl-border)] text-[var(--tl-text)]'}`}>
+                {option.label}
+              </button>
+            ))}
+          </div>
+          {draft.operationMode === 'MONITORING' && <p className="text-[11px] text-[var(--tl-text-variant)]">Catat hasil inspeksi aktual. Tidak membuat record pestisida; laporan wajib masuk tinjauan Admin.</p>}
+          {draft.operationMode === 'TREATMENT' && <>
           <div className="space-y-2">
             {availableMethods.map(m => {
               const selected = draft.methods.includes(m.label);
@@ -1312,7 +1557,7 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
               onClick={() => setShowTechDetails(v => !v)}
               className="w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-[var(--tl-text-variant)] cursor-pointer"
             >
-              <span>Detail Obat &amp; Dosis (Opsional)</span>
+              <span>Detail Bahan, Dosis &amp; Luas Aktual (Wajib)</span>
               {showTechDetails ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
             </button>
             {showTechDetails && (
@@ -1346,6 +1591,8 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                     </label>
                     <input
                       type="number"
+                      min="0.01"
+                      step="any"
                       value={draft.treatmentAreaSqm}
                       onChange={e => updateDraft('treatmentAreaSqm', e.target.value)}
                       className="w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs font-mono text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
@@ -1355,12 +1602,13 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
               </div>
             )}
           </div>
+          </>}
         </section>
 
         {/* ================================================================ */}
         {/* BAGIAN 3 — AREA TINDAKAN & PERLINDUNGAN                          */}
         {/* ================================================================ */}
-        <section className="rounded-2xl bg-[var(--tl-card)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
+        <section className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[10.5px] font-bold flex items-center justify-center shrink-0">
@@ -1479,7 +1727,7 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
         {/* ================================================================ */}
         {/* BAGIAN 4 — SARAN, REKOMENDASI & DOKUMENTASI FOTO (MAKS 6 FOTO)   */}
         {/* ================================================================ */}
-        <section className="rounded-2xl bg-[var(--tl-card)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
+        <section className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] p-3.5 space-y-3 shadow-[var(--tl-shadow-card)]">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[10.5px] font-bold flex items-center justify-center shrink-0">
@@ -1505,20 +1753,32 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                   if (cur.includes(chip)) return;
                   updateDraft('recommendations', cur ? `${cur}. ${chip}` : chip);
                 }}
-                className="min-h-[34px] px-3 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] text-[11px] font-semibold text-[var(--tl-text)] active:scale-[0.98] cursor-pointer"
+                className="min-h-[34px] px-3 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[11px] font-semibold text-[var(--tl-text)] active:scale-[0.98] cursor-pointer"
               >
                 + {chip}
               </button>
             ))}
           </div>
 
-          <textarea
-            rows={3}
-            value={draft.recommendations}
-            onChange={e => updateDraft('recommendations', e.target.value)}
-            placeholder="Tulis saran perbaikan sanitasi, kelembaban, atau jadwal kontrol lanjutan untuk klien..."
-            className="w-full p-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
-          />
+          <div data-tour="worksheet-voice" className="space-y-2">
+            <VoiceDictationButton
+              value={draft.recommendations}
+              onChange={next => updateDraft('recommendations', next)}
+              fieldLabel="catatan observasi dan saran lapangan"
+              variant="lite"
+              onActivityChange={handleDictationActivity}
+            />
+            <textarea
+              id="worksheet-observations-textarea"
+              aria-label="Catatan observasi lapangan dan saran untuk klien"
+              data-testid="worksheet-observations-textarea"
+              rows={4}
+              value={draft.recommendations}
+              onChange={e => updateDraft('recommendations', e.target.value)}
+              placeholder="Tulis temuan lapangan dan saran untuk pelanggan."
+              className="w-full p-3 rounded-xl bg-[var(--tl-low)] border border-[var(--tl-border)] text-xs leading-relaxed text-[var(--tl-text)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+            />
+          </div>
 
           {/* 2-Column Photo Capture Grid (Max 6 compressed photos) */}
           <div className="space-y-2 pt-1">
@@ -1564,7 +1824,7 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                     ) : (
                       <button
                         type="button"
-                        disabled={!canTakeMoreProgress}
+                        disabled={!canTakeMoreProgress || !isOnline}
                         onClick={() => onCapturePhoto(slot.tag)}
                         className="w-full h-24 rounded-lg border border-dashed border-[var(--tl-outline-variant)] bg-[var(--tl-card)] flex flex-col items-center justify-center gap-1 text-[var(--tl-text-variant)] disabled:opacity-45 active:scale-[0.98] cursor-pointer"
                       >
@@ -1590,7 +1850,10 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
         {/* ================================================================ */}
         {/* BAGIAN 5 — PENGESAHAN LAPANGAN (2 TAHAP VALIDASI)                */}
         {/* ================================================================ */}
-        <section className="rounded-2xl bg-[var(--tl-card)] p-3.5 space-y-3.5 shadow-[var(--tl-shadow-card)]">
+        <section
+          data-tour="worksheet-sign"
+          className="rounded-2xl bg-[var(--tl-card)] border border-[var(--tl-border)] p-3.5 space-y-3.5 shadow-[var(--tl-shadow-card)]"
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="w-5 h-5 rounded-full bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[10.5px] font-bold flex items-center justify-center shrink-0">
@@ -1599,7 +1862,7 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
               <div>
                 <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Pengesahan Lapangan</h2>
                 <p className="text-[10.5px] text-[var(--tl-text-variant)]">
-                  2 tahap validasi: Teknisi Utama &amp; Customer (PIC)
+                  Tanda tangan teknisi dan pelanggan
                 </p>
               </div>
             </div>
@@ -1663,7 +1926,8 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                   onPointerDown={startTechSign}
                   onPointerMove={drawTechSign}
                   onPointerUp={endTechSign}
-                  onPointerOut={endTechSign}
+                  onPointerCancel={endTechSign}
+                  aria-label="Bidang tanda tangan teknisi"
                   className="w-full h-full cursor-crosshair relative z-10"
                   style={{ touchAction: 'none' }}
                 />
@@ -1677,21 +1941,23 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
               <UserCheck size={15} className="text-[var(--tl-secondary)] shrink-0" />
               <div>
                 <span className="block text-[10px] font-bold uppercase tracking-wider text-[var(--tl-text-variant)]">
-                  Tahap 2 · Customer / Pihak Lokasi
+                  Tahap 2 · Pelanggan
                 </span>
                 <strong className="block text-xs font-bold text-[var(--tl-text)]">
-                  Data PIC &amp; Serah Terima Layar
+                  Tanda Tangan Pelanggan
                 </strong>
               </div>
             </div>
 
             <div className="space-y-2.5">
               <div>
-                <label className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
-                  Nama Penerima / PIC *
+                <label htmlFor="worksheet-pic-name" className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
+                  Nama Perwakilan Pelanggan (PIC) *
                 </label>
                 <input
+                  id="worksheet-pic-name"
                   type="text"
+                  aria-required="true"
                   value={draft.clientName}
                   onChange={e => updateDraft('clientName', e.target.value)}
                   placeholder="cth: Bapak Hendra Wijaya"
@@ -1722,10 +1988,11 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
+                <label htmlFor="worksheet-pic-phone" className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
                   Nomor WhatsApp PIC (Opsional)
                 </label>
                 <input
+                  id="worksheet-pic-phone"
                   type="tel"
                   value={draft.clientPhone}
                   onChange={e => updateDraft('clientPhone', e.target.value)}
@@ -1734,28 +2001,9 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
                 />
               </div>
 
-              {/* Handoff Trigger Box */}
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={handleProceed}
-                className="w-full p-3.5 rounded-xl border border-dashed border-[var(--tl-secondary)] bg-[var(--tl-card)] hover:bg-[var(--tl-container)]/40 flex items-center justify-between gap-3 text-left active:scale-[0.99] transition-all cursor-pointer"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-full bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] flex items-center justify-center shrink-0">
-                    <PenTool size={16} />
-                  </div>
-                  <div className="min-w-0">
-                    <strong className="block text-xs font-bold text-[var(--tl-text)]">
-                      Tap untuk Tanda Tangan Customer
-                    </strong>
-                    <small className="block text-[10.5px] text-[var(--tl-text-variant)]">
-                      Ambil foto akhir &amp; serahkan HP ke PIC untuk TTD + penilaian rahasia
-                    </small>
-                  </div>
-                </div>
-                <ArrowRight size={16} className="text-[var(--tl-secondary)] shrink-0" />
-              </button>
+              <p className="text-[11px] text-[var(--tl-text-variant)] leading-relaxed">
+                Serahkan perangkat kepada perwakilan pelanggan untuk tanda tangan.
+              </p>
             </div>
           </div>
         </section>
@@ -1765,17 +2013,14 @@ export const TechnicianWorksheet: React.FC<TechnicianWorksheetProps> = ({
       <div className="tech-sticky-tray space-y-2">
         <button
           type="button"
-          disabled={isSaving}
+          disabled={isSaving || dictationActive}
           onClick={handleProceed}
           className="w-full min-h-[48px] px-4 rounded-xl bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] text-xs font-bold flex items-center justify-center gap-2 shadow-sm active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
         >
-          <span>{isSaving ? 'Menyimpan Laporan...' : 'Lanjut ke Tanda Tangan & Feedback'}</span>
+          <span>{isSaving ? 'Menyimpan Laporan...' : 'Lanjut ke Tanda Tangan'}</span>
           <ArrowRight size={16} />
         </button>
-        <div className="flex items-center justify-center gap-1.5 text-[10.5px] text-[var(--tl-text-variant)]">
-          <Lock size={11} />
-          <span>Penilaian kepuasan klien bersifat rahasia &amp; langsung ke manajemen.</span>
-        </div>
+        {dictationActive && <p role="status" className="text-center text-[11px] text-[var(--tl-text-variant)]">Lepas tombol bicara dan tunggu hingga dikte selesai.</p>}
       </div>
 
       <ConfirmActionModal request={confirmRequest} onClose={closeConfirm} />

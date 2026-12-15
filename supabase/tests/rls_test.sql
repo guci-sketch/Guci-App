@@ -1,5 +1,18 @@
--- Uji isolasi tenant, RLS, hak kolom, dan RPC. Jalankan pada DB hasil migrasi 00..04 sebagai superuser:
---   psql -d <db> -v ON_ERROR_STOP=0 -f supabase/tests/rls_test.sql | grep -E "^(PASS|FAIL)"
+-- DESTRUKTIF: skrip ini TRUNCATE companies CASCADE dan auth.users.
+-- HANYA untuk database khusus yang boleh dihapus, bukan database aplikasi atau staging bersama.
+-- Guard wajib: nama database fieldwork_rls_disposable_test dan variabel berikut disetel.
+-- psql -d fieldwork_rls_disposable_test -v FIELDWORK_RLS_DISPOSABLE=1 -f supabase/tests/rls_test.sql
+\if :{?FIELDWORK_RLS_DISPOSABLE}
+\else
+  \echo 'DITOLAK: tes destruktif memerlukan database disposable khusus dan FIELDWORK_RLS_DISPOSABLE.'
+  \quit
+\endif
+SELECT current_database() = 'fieldwork_rls_disposable_test' AS fieldwork_disposable_database \gset
+\if :fieldwork_disposable_database
+\else
+  \echo 'DITOLAK: nama database bukan fieldwork_rls_disposable_test. Tidak ada data diubah.'
+  \quit
+\endif
 \set QUIET on
 \pset tuples_only on
 \pset format unaligned
