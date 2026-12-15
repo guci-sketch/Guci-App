@@ -40,7 +40,7 @@ export function CheckoutHandoffModal({ isOnline, onCapture, onReturn }: Checkout
     <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-[#233144]/60">
       <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby="checkout-handoff-title"
         aria-describedby="checkout-handoff-description" onKeyDown={onKeyDown}
-        className="tech-lite-shell bg-[var(--tl-card)] rounded-t-2xl sm:rounded-2xl w-full max-w-[430px] p-5 shadow-2xl space-y-4">
+        className="tech-lite-shell bg-[var(--tl-card)] rounded-t-2xl sm:rounded-2xl w-full max-w-[430px] max-h-[92dvh] overflow-y-auto p-4 sm:p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl space-y-4">
         <div className="flex gap-3 items-start">
           <div className="w-11 h-11 rounded-xl bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] flex items-center justify-center shrink-0">
             <Camera size={22} aria-hidden="true" />
@@ -52,7 +52,7 @@ export function CheckoutHandoffModal({ isOnline, onCapture, onReturn }: Checkout
             <p id="checkout-handoff-description" className="mt-1 text-sm leading-relaxed text-[var(--tl-text-variant)]">
               {confirmReturn
                 ? 'Tanda tangan pelanggan perlu diisi ulang setelah kembali ke lembar kerja.'
-                : 'Serahkan perangkat kepada teknisi untuk mengambil foto akhir dan menyelesaikan laporan.'}
+                : 'Serahkan perangkat kepada teknisi untuk mengambil foto check-out langsung dari kamera dan mengirim laporan.'}
             </p>
           </div>
         </div>
@@ -60,7 +60,7 @@ export function CheckoutHandoffModal({ isOnline, onCapture, onReturn }: Checkout
         <div className="flex flex-col gap-2">
           <button ref={mainButton} type="button" onClick={confirmReturn ? () => setConfirmReturn(false) : onCapture} disabled={!confirmReturn && !isOnline}
             className="min-h-[48px] rounded-xl bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-sm font-semibold disabled:opacity-60 cursor-pointer focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[var(--tl-primary)]">
-            {confirmReturn ? 'Lanjutkan' : 'Ambil Foto Akhir'}
+            {confirmReturn ? 'Tetap di Sini' : 'Ambil Foto Akhir'}
           </button>
           <button ref={returnButton} type="button" onClick={confirmReturn ? onReturn : () => setConfirmReturn(true)}
             className="min-h-[48px] rounded-xl bg-[var(--tl-low)] text-[var(--tl-text)] text-sm font-semibold cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--tl-primary)]">

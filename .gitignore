@@ -22,7 +22,6 @@ uploads/*
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-
 Styling-Reference/
 Data Gudang/
 Data Penawaran/
@@ -30,7 +29,6 @@ Data Penawaran/
 # Local AI agents, skills, and prompts (development & memory only)
 .agents/
 skills/
-Ayling-*/
 AGENTS.md
 agent_lean_prompt_v2.md
 antislop.md

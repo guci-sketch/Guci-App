@@ -48,7 +48,7 @@ import {
 } from './techLiteUtils';
 import { ConfirmActionModal, useConfirmAction } from './ConfirmActionModal';
 import { MIN_SIGNED_STROKE_PX, canOpenPicEvaluation } from './picReviewIntegrity';
-import { VoiceDictationButton } from './VoiceDictationButton';
+import { ReportNotesVoiceControl } from './ReportNotesVoiceControl';
 import {
   formatAccuracyLabel,
   formatWorkPointCoordinates,
@@ -454,6 +454,11 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
   const provisionalPin = resolveAttendanceAnchor(report).provisional;
   const requiresLocationReview = provisionalPin || report.checkInValid === false;
   const progressPhotos = report.photos.filter(p => p.photoType === 'PROGRESS');
+  const legacyUnslottedPhotos = [
+    ...progressPhotos.filter(p => p.photoTag === 'BEFORE').slice(1),
+    ...progressPhotos.filter(p => p.photoTag === 'AFTER').slice(1),
+    ...progressPhotos.filter(p => !p.photoTag).slice(2),
+  ];
   const totalPhotos = report.photos.length;
   const canTakeMoreProgress = totalPhotos < MAX_PHOTOS_PER_REPORT && progressPhotos.length < 4;
 
@@ -710,7 +715,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
     <div className="flex flex-col min-h-full bg-[var(--tl-surface)]">
       {/* Frosted Sticky Header */}
       <header
-        className="sticky top-0 z-30 px-4 h-14 flex items-center justify-between gap-2 backdrop-blur-md shrink-0"
+        className="sticky top-0 z-30 px-3 sm:px-4 py-1.5 min-h-14 grid grid-cols-1 min-[400px]:grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5 backdrop-blur-md shrink-0"
         style={{
           background: 'color-mix(in srgb, var(--tl-surface) 92%, transparent)',
           boxShadow: 'var(--tl-shadow-head)',
@@ -721,13 +726,13 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
             type="button"
             onClick={handleRequestBack}
             aria-label="Kembali"
-            className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--tl-text)] hover:bg-[var(--tl-low)] active:scale-95 transition-transform cursor-pointer shrink-0"
+            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--tl-text)] hover:bg-[var(--tl-low)] active:scale-95 transition-transform cursor-pointer shrink-0"
           >
             <ArrowLeft size={19} />
           </button>
           <div className="min-w-0">
-            <h1 className="text-[14px] font-bold text-[var(--tl-text)] truncate leading-tight">
-              Form Laporan Pekerjaan
+            <h1 className="text-[13px] sm:text-[14px] font-bold text-[var(--tl-text)] leading-tight break-words">
+              Laporan Pekerjaan
             </h1>
             <span className="block text-[10.5px] font-medium text-[var(--tl-text-variant)] truncate">
               {woCode} · {isTermite ? 'Anti Rayap' : 'Pest Control'}
@@ -735,7 +740,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex justify-between min-[400px]:justify-end items-center gap-1.5 shrink-0">
           {onOpenGuide && (
             <button
               type="button"
@@ -743,7 +748,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               onClick={onOpenGuide}
               aria-label="Panduan Form Laporan"
               title="Panduan Form Laporan"
-              className="w-8 h-8 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+              className="w-11 h-11 rounded-full bg-[var(--tl-low)] hover:bg-[var(--tl-container)] border border-[var(--tl-border)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)] flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
             >
               <HelpCircle size={15} />
             </button>
@@ -811,7 +816,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
             {effectiveSyncState === 'offline' ? 'Offline · ' : 'Koneksi tidak stabil · '}
             {draftSaved
               ? 'Draf formulir lokal belum terkirim. Foto, GPS dan pengiriman memerlukan internet.'
-              : 'Draf belum tersimpan. Jangan tutup form sebelum memeriksa koneksi.'}
+              : 'Draf belum tersimpan. Jangan tutup formulir sebelum memeriksa koneksi.'}
           </span>
           {effectiveSyncState === 'unstable' && onManualSync && (
             <button
@@ -819,7 +824,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               data-testid="worksheet-manual-sync-btn"
               onClick={onManualSync}
               disabled={isSyncing}
-              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[11px] font-semibold shrink-0 whitespace-nowrap active:scale-95 transition-transform cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 min-h-11 px-2.5 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] text-[11px] font-semibold shrink-0 whitespace-nowrap active:scale-95 transition-transform cursor-pointer disabled:opacity-60"
             >
               <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
               <span>Muat ulang</span>
@@ -994,7 +999,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                 1
               </span>
               <div>
-                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Detail Temuan Per Hama</h2>
+                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Temuan Hama</h2>
                 <p className="text-[10.5px] text-[var(--tl-text-variant)]">
                   {isTermite
                     ? 'Centang spesies rayap & tandai estimasi keparahan'
@@ -1034,7 +1039,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                         )
                       )
                     }
-                    className="w-full flex items-center justify-between gap-2.5 text-left cursor-pointer"
+                    className="w-full min-h-11 flex items-center justify-between gap-2.5 text-left cursor-pointer"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <span
@@ -1063,7 +1068,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                         Jumlah titik temuan teramati
                         <input type="number" min="1" step="1" value={sp.quantity || ''}
                           onChange={e => updateDraft('termiteEntries', draft.termiteEntries.map(item => item.id === sp.id ? { ...item, quantity: Number(e.target.value) } : item))}
-                          className="mt-1 w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)]" />
+                          className="mt-1 w-full min-w-0 h-11 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)]" />
                       </label>
                       {/* Indicator Chips */}
                       <div className="flex flex-wrap gap-1.5">
@@ -1186,7 +1191,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                           )
                         }
                         placeholder="Titik serangan (cth: Kusen & plafon)"
-                        className="w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                        className="w-full min-w-0 h-11 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                       />
                     </div>
                   )}
@@ -1200,7 +1205,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                   value={newSpeciesInput}
                   onChange={e => setNewSpeciesInput(e.target.value)}
                   placeholder="Tambah spesies rayap kustom..."
-                  className="flex-1 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                  className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                 />
                 <button
                   type="button"
@@ -1253,7 +1258,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                           )
                         )
                       }
-                      className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
+                      className="flex min-h-11 items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
                     >
                       <span
                         className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 transition-colors ${
@@ -1265,7 +1270,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                         {pest.selected && <Check size={13} />}
                       </span>
                       <div className="min-w-0">
-                        <strong className="block text-xs font-bold text-[var(--tl-text)] truncate">
+                        <strong className="block text-xs font-bold text-[var(--tl-text)] break-words">
                           {pest.name}
                         </strong>
                         <span className="block text-[10.5px] text-[var(--tl-text-variant)]">
@@ -1275,7 +1280,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                     </button>
 
                     {pest.selected && (
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex justify-between min-[400px]:justify-end items-center gap-1.5 shrink-0">
                         <button
                           type="button"
                           aria-label={`Kurangi ${pest.name}`}
@@ -1289,7 +1294,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                               )
                             )
                           }
-                          className="w-9 h-9 rounded-lg bg-[var(--tl-card)] text-[var(--tl-text)] flex items-center justify-center active:scale-95 cursor-pointer"
+                          className="w-11 h-11 rounded-lg bg-[var(--tl-card)] text-[var(--tl-text)] flex items-center justify-center active:scale-95 cursor-pointer"
                         >
                           <Minus size={14} />
                         </button>
@@ -1307,7 +1312,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                               )
                             )
                           }
-                          className="w-9 h-9 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] flex items-center justify-center active:scale-95 cursor-pointer"
+                          className="w-11 h-11 rounded-lg bg-[var(--tl-primary)] text-[var(--tl-on-primary)] flex items-center justify-center active:scale-95 cursor-pointer"
                         >
                           <Plus size={14} />
                         </button>
@@ -1368,7 +1373,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                                   )
                                 )
                               }
-                              className={`min-h-[32px] px-2.5 rounded-full text-[10.5px] font-semibold cursor-pointer ${
+                              className={`min-h-11 px-2.5 rounded-full text-[10.5px] font-semibold cursor-pointer ${
                                 active
                                   ? 'bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)]'
                                   : 'bg-[var(--tl-card)] text-[var(--tl-text-variant)]'
@@ -1394,7 +1399,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                           )
                         }
                         placeholder="Lokasi temuan (cth: Pantry & saluran)"
-                        className="w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                        className="w-full min-w-0 h-11 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                       />
                     </div>
                   )}
@@ -1408,7 +1413,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                   value={newPestInput}
                   onChange={e => setNewPestInput(e.target.value)}
                   placeholder="Tambah jenis hama kustom..."
-                  className="flex-1 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                  className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                 />
                 <button
                   type="button"
@@ -1448,7 +1453,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                 2
               </span>
               <div>
-                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Tindakan Treatment &amp; Metode</h2>
+                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Metode Penanganan</h2>
                 <p className="text-[10.5px] text-[var(--tl-text-variant)]">
                   Pilih metode penanganan yang diterapkan di lokasi
                 </p>
@@ -1467,7 +1472,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               </button>
             ))}
           </div>
-          {draft.operationMode === 'MONITORING' && <p className="text-[11px] text-[var(--tl-text-variant)]">Catat hasil inspeksi aktual. Tidak membuat record pestisida; laporan wajib masuk tinjauan Admin.</p>}
+          {draft.operationMode === 'MONITORING' && <p className="text-[11px] text-[var(--tl-text-variant)]">Catat hasil inspeksi aktual. Tidak perlu mencatat pestisida. Laporan akan ditinjau Admin.</p>}
           {draft.operationMode === 'TREATMENT' && <>
           <div className="space-y-2">
             {availableMethods.map(m => {
@@ -1475,7 +1480,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               return (
                 <button
                   key={m.label}
-                  type="button"
+                  type="button" aria-pressed={selected}
                   onClick={() => updateDraft('methods', toggleStringItem(draft.methods, m.label))}
                   className={`w-full min-h-[54px] px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-3 text-left transition-all active:scale-[0.99] cursor-pointer ${
                     selected
@@ -1531,7 +1536,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               value={newMethodInput}
               onChange={e => setNewMethodInput(e.target.value)}
               placeholder="Tambah treatment khusus..."
-              className="flex-1 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+              className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
             />
             <button
               type="button"
@@ -1570,7 +1575,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                     type="text"
                     value={draft.chemicalName}
                     onChange={e => updateDraft('chemicalName', e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                    className="w-full min-w-0 h-11 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                   />
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -1582,7 +1587,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                       type="text"
                       value={draft.dosage}
                       onChange={e => updateDraft('dosage', e.target.value)}
-                      className="w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                      className="w-full min-w-0 h-11 px-3 rounded-lg bg-[var(--tl-card)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                     />
                   </div>
                   <div>
@@ -1595,7 +1600,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                       step="any"
                       value={draft.treatmentAreaSqm}
                       onChange={e => updateDraft('treatmentAreaSqm', e.target.value)}
-                      className="w-full h-10 px-3 rounded-lg bg-[var(--tl-card)] text-xs font-mono text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                      className="w-full min-w-0 h-11 px-3 rounded-lg bg-[var(--tl-card)] text-xs font-mono text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                     />
                   </div>
                 </div>
@@ -1615,7 +1620,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                 3
               </span>
               <div>
-                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Area Tindakan &amp; Perlindungan</h2>
+                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Area Penanganan</h2>
                 <p className="text-[10.5px] text-[var(--tl-text-variant)]">
                   Tandai area pengerjaan &amp; titik prioritas tinggi
                 </p>
@@ -1651,7 +1656,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                         );
                       }
                     }}
-                    className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
+                    className="flex min-h-11 items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
                   >
                     <span
                       className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 ${
@@ -1663,7 +1668,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                       {selected && <Check size={13} />}
                     </span>
                     <div className="min-w-0">
-                      <strong className="block text-xs font-bold text-[var(--tl-text)] truncate">
+                      <strong className="block text-xs font-bold text-[var(--tl-text)] break-words">
                         {area.name}
                       </strong>
                       <span className="block text-[10.5px] text-[var(--tl-text-variant)]">
@@ -1678,7 +1683,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                       onClick={() =>
                         updateDraft('priorityAreas', toggleStringItem(draft.priorityAreas, area.name))
                       }
-                      className={`min-h-[32px] px-2.5 rounded-full text-[10.5px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer ${
+                      className={`min-h-11 px-2.5 rounded-full text-[10.5px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer ${
                         isPriority
                           ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
                           : 'bg-[var(--tl-card)] text-[var(--tl-text-variant)]'
@@ -1701,7 +1706,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               value={newAreaInput}
               onChange={e => setNewAreaInput(e.target.value)}
               placeholder="Tambah area (cth: Gudang Lt. 3)..."
-              className="flex-1 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+              className="flex-1 min-w-0 h-11 px-3 rounded-xl bg-[var(--tl-low)] text-xs text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
             />
             <button
               type="button"
@@ -1761,7 +1766,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
           </div>
 
           <div data-tour="worksheet-voice" className="space-y-2">
-            <VoiceDictationButton
+            <ReportNotesVoiceControl
               value={draft.recommendations}
               onChange={next => updateDraft('recommendations', next)}
               fieldLabel="catatan observasi dan saran lapangan"
@@ -1784,10 +1789,10 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
           <div className="space-y-2 pt-1">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-[var(--tl-text)]">
-                Dokumentasi Foto ({totalPhotos}/{MAX_PHOTOS_PER_REPORT})
+                Foto dokumentasi ({progressPhotos.length}/4)
               </span>
               <span className="text-[10.5px] font-medium text-[var(--tl-text-variant)]">
-                Otomatis terkompresi
+                Kamera atau galeri
               </span>
             </div>
 
@@ -1817,6 +1822,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                           purged={!!matchedPhoto.purgedAt}
                           className="w-full h-full object-cover"
                         />
+                        {matchedPhoto.metadata.source === 'GALLERY' && <span className="absolute bottom-1.5 left-1.5 rounded bg-black/75 px-2 py-1 text-[10px] font-semibold text-white">Galeri</span>}
                         <span className="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-sm">
                           <Check size={13} />
                         </span>
@@ -1829,7 +1835,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                         className="w-full h-24 rounded-lg border border-dashed border-[var(--tl-outline-variant)] bg-[var(--tl-card)] flex flex-col items-center justify-center gap-1 text-[var(--tl-text-variant)] disabled:opacity-45 active:scale-[0.98] cursor-pointer"
                       >
                         <Camera size={18} className="text-[var(--tl-secondary)]" />
-                        <span className="text-[10.5px] font-semibold">Ambil Foto</span>
+                        <span className="text-[10.5px] font-semibold">Tambah Foto</span>
                       </button>
                     )}
                     <div className="px-0.5">
@@ -1843,6 +1849,15 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                   </div>
                 );
               })}
+              {legacyUnslottedPhotos.map((photo, i) => (
+                <div key={photo.id} className="rounded-xl bg-[var(--tl-low)] p-2 flex flex-col gap-1.5">
+                  <button type="button" onClick={() => onViewPhoto(photo)} className="relative w-full h-24 rounded-lg overflow-hidden cursor-pointer">
+                    <AuthedImage path={photo.url} alt={`Dokumentasi tambahan ${i + 1}`} purged={!!photo.purgedAt} className="w-full h-full object-cover" />
+                    {photo.metadata.source === 'GALLERY' && <span className="absolute bottom-1.5 left-1.5 rounded bg-black/75 px-2 py-1 text-[10px] font-semibold text-white">Galeri</span>}
+                  </button>
+                  <span className="text-[11px] font-semibold text-[var(--tl-text)]">Dokumentasi tambahan</span>
+                </div>
+              ))}
             </div>
           </div>
         </section>
@@ -1860,7 +1875,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                 5
               </span>
               <div>
-                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Pengesahan Lapangan</h2>
+                <h2 className="text-[13px] font-bold text-[var(--tl-text)]">Tanda Tangan</h2>
                 <p className="text-[10.5px] text-[var(--tl-text-variant)]">
                   Tanda tangan teknisi dan pelanggan
                 </p>
@@ -1880,7 +1895,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                   <span className="block text-[10px] font-bold uppercase tracking-wider text-[var(--tl-text-variant)]">
                     Tahap 1 · Teknisi Utama
                   </span>
-                  <strong className="block text-xs font-bold text-[var(--tl-text)] truncate">
+                  <strong className="block text-xs font-bold text-[var(--tl-text)] break-words">
                     {technicianName}
                     {technicianNip ? ` (${technicianNip})` : ''}
                   </strong>
@@ -1889,11 +1904,11 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
               {draft.technicianSignature ? (
                 <span className="px-2 py-0.5 rounded-full bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] text-[10px] font-bold inline-flex items-center gap-1 shrink-0">
                   <CheckCircle2 size={11} />
-                  <span>Tervalidasi</span>
+                  <span>Tersimpan</span>
                 </span>
               ) : (
                 <span className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
-                  Wajib TTD
+                  Wajib diisi
                 </span>
               )}
             </div>
@@ -1901,21 +1916,21 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-[var(--tl-text-variant)]">
-                  Tanda tangan teknisi pelaksana:
+                  Tanda tangan teknisi:
                 </span>
                 {draft.technicianSignature && (
                   <button
                     type="button"
                     onClick={handleRequestClearTechSign}
-                    className="text-[11px] font-semibold text-[var(--tl-error)] inline-flex items-center gap-1 cursor-pointer"
+                    className="min-h-11 px-2 text-xs font-semibold text-[var(--tl-error)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Eraser size={12} /> Bersihkan
                   </button>
                 )}
               </div>
-              <div className="h-32 rounded-xl bg-white border border-[var(--tl-container)] relative overflow-hidden touch-none">
+              <div className="h-40 rounded-xl bg-white border border-[var(--tl-container)] relative overflow-hidden touch-none">
                 {!draft.technicianSignature && (
-                  <div className="absolute inset-0 flex items-center justify-center gap-1.5 text-slate-400 pointer-events-none text-xs">
+                  <div className="absolute inset-0 flex items-center justify-center gap-1.5 text-slate-600 pointer-events-none text-xs">
                     <PenTool size={14} />
                     <span>Goreskan tanda tangan teknisi</span>
                   </div>
@@ -1961,7 +1976,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                   value={draft.clientName}
                   onChange={e => updateDraft('clientName', e.target.value)}
                   placeholder="cth: Bapak Hendra Wijaya"
-                  className="w-full h-11 px-3 rounded-xl bg-[var(--tl-card)] text-xs font-medium text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                  className="w-full min-w-0 h-11 px-3 rounded-xl bg-[var(--tl-card)] text-base sm:text-sm font-medium text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                 />
               </div>
 
@@ -1969,13 +1984,13 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                 <label className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
                   Jabatan / Peran
                 </label>
-                <div className="flex flex-wrap gap-1.5 mb-2">
+                <div className="grid grid-cols-2 gap-2 mb-2" role="group" aria-label="Jabatan perwakilan pelanggan">
                   {CLIENT_ROLES.map(role => (
                     <button
                       key={role}
                       type="button"
-                      onClick={() => updateDraft('clientRole', role)}
-                      className={`px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                      onClick={() => updateDraft('clientRole', role)} aria-pressed={draft.clientRole === role}
+                      className={`min-h-11 px-2.5 py-2 rounded-xl text-[11px] font-semibold cursor-pointer ${
                         draft.clientRole === role
                           ? 'bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)]'
                           : 'bg-[var(--tl-card)] text-[var(--tl-text-variant)]'
@@ -1989,7 +2004,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
 
               <div>
                 <label htmlFor="worksheet-pic-phone" className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
-                  Nomor WhatsApp PIC (Opsional)
+                  Nomor WhatsApp (opsional)
                 </label>
                 <input
                   id="worksheet-pic-phone"
@@ -1997,7 +2012,7 @@ const ScopedTechnicianWorksheet: React.FC<TechnicianWorksheetProps & { scope: Te
                   value={draft.clientPhone}
                   onChange={e => updateDraft('clientPhone', e.target.value)}
                   placeholder="cth: 081234567890"
-                  className="w-full h-11 px-3 rounded-xl bg-[var(--tl-card)] text-xs font-mono text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                  className="w-full min-w-0 h-11 px-3 rounded-xl bg-[var(--tl-card)] text-base sm:text-sm font-mono text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                 />
               </div>
 

@@ -774,12 +774,14 @@ const ExecutorHomeSession: React.FC = () => {
 
   const handleCaptureComplete = async (capturedData: {
     photoBlob: Blob;
+    photoSource?: 'GALLERY';
     latitude: number;
     longitude: number;
     accuracy: number;
   }) => {
     if (identityRef.current !== identity || !identity || !activeCameraAction) throw new Error('Tugas tidak tersedia. Buka kembali tugas.');
     const { type, report, photoTag } = activeCameraAction;
+    if (capturedData.photoSource === 'GALLERY' && type !== 'PROGRESS') throw new Error('Presensi memerlukan foto baru dari kamera.');
     setActionError(null);
     if (!navigator.onLine) throw new Error('Internet wajib untuk menyimpan bukti GPS dan foto. Sambungkan internet lalu ambil ulang.');
     if (attendanceNeedsRefresh.current) throw new Error('Hasil sebelumnya belum terkonfirmasi. Tutup kamera lalu muat ulang tugas.');

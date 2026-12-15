@@ -26,3 +26,16 @@ test('offline final handoff disables capture and provides recovery guidance', ()
   assert.match(markup, /<button[^>]*disabled=""[^>]*>Ambil Foto Akhir<\/button>/);
   assert.doesNotMatch(markup, /<button[^>]*disabled=""[^>]*>Kembali ke Lembar Kerja<\/button>/);
 });
+
+test('initial PIC signature controls retain touch targets and stack input fields on narrow screens', () => {
+  const markup = renderToStaticMarkup(<CustomerReviewFormModal initialName="QA PIC" onClose={() => {}} onSubmit={async () => {}} />);
+  assert.match(markup, /aria-label="Tutup" class="w-11 h-11/);
+  assert.match(markup, /grid-cols-1 min-\[375px\]:grid-cols-2/);
+  assert.match(markup, /pb-\[max\(1.5rem,env\(safe-area-inset-bottom\)\)\]/);
+});
+
+test('final handoff clearly requests live camera evidence and allows scroll on short screens', () => {
+  const markup = renderToStaticMarkup(<CheckoutHandoffModal isOnline onCapture={() => {}} onReturn={() => {}} />);
+  assert.match(markup, /foto check-out langsung dari kamera/);
+  assert.match(markup, /max-h-\[92dvh\] overflow-y-auto/);
+});

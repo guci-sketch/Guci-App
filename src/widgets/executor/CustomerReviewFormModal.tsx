@@ -265,16 +265,16 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
         className="tech-lite-shell bg-[var(--tl-card)] rounded-t-2xl sm:rounded-2xl w-full max-w-[430px] overflow-hidden flex flex-col max-h-[92dvh] shadow-2xl"
       >
         {/* Reference-matched Bottom-Sheet Header */}
-        <div className="px-4 pt-4 pb-3 border-b border-[var(--tl-container)] flex items-center justify-between shrink-0">
+        <div className="px-4 pt-4 pb-3 border-b border-[var(--tl-container)] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-full bg-[var(--tl-secondary-container)] text-[var(--tl-on-secondary-container)] flex items-center justify-center shrink-0">
               {step === 'SIGN_STAGE' ? <PenTool size={16} /> : <Star size={16} />}
             </div>
             <div className="min-w-0">
-              <h2 ref={headingRef} tabIndex={-1} id="pic-sign-review-title" className="text-[14.5px] font-bold text-[var(--tl-text)] leading-tight truncate">
+              <h2 ref={headingRef} tabIndex={-1} id="pic-sign-review-title" className="text-[14.5px] font-bold text-[var(--tl-text)] leading-tight break-words">
                 {step === 'SIGN_STAGE' ? 'Tanda Tangan Pelanggan' : 'Penilaian Layanan'}
               </h2>
-              <p className="text-[11px] text-[var(--tl-text-variant)] truncate mt-0.5">
+              <p className="text-[11px] text-[var(--tl-text-variant)] break-words line-clamp-2 mt-0.5">
                 {name ? `${name}${projectName ? ` · ${projectName}` : ''}` : projectName || 'Pengesahan Berita Acara'}
               </p>
             </div>
@@ -284,7 +284,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
               type="button"
               onClick={handleRequestClose}
               aria-label="Tutup"
-              className="w-9 h-9 rounded-full bg-[var(--tl-container)] flex items-center justify-center text-[var(--tl-text)] hover:bg-[var(--tl-high)] cursor-pointer shrink-0"
+              className="w-11 h-11 rounded-full bg-[var(--tl-container)] flex items-center justify-center text-[var(--tl-text)] hover:bg-[var(--tl-high)] cursor-pointer shrink-0"
             >
               <X size={18} />
             </button>
@@ -300,7 +300,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
               exit={{ opacity: 0, x: -10 }}
               transition={{ duration: 0.16 }}
               onSubmit={handleProceedToStrictEval}
-              className="overflow-y-auto p-5 space-y-4 pb-6"
+              className="overflow-y-auto p-4 sm:p-5 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]"
             >
               {error && (
                 <div role="alert" className="px-3.5 py-2.5 bg-[var(--tl-error-container)] rounded-xl text-[var(--tl-on-error-container)] text-xs font-semibold">
@@ -309,7 +309,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
               )}
 
               {/* Compact Pre-filled Recipient Info */}
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 min-[375px]:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="pic-sign-name" className="block text-[11px] font-semibold text-[var(--tl-text-variant)] mb-1">
                     Nama Penandatangan
@@ -321,7 +321,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                     value={name}
                     onChange={e => setName(e.target.value)}
                     placeholder="Nama PIC"
-                    className="w-full h-11 px-3 bg-[var(--tl-low)] rounded-lg text-xs font-medium text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                    className="w-full min-w-0 h-11 px-3 bg-[var(--tl-low)] rounded-lg text-base sm:text-sm font-medium text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                   />
                 </div>
                 <div>
@@ -334,14 +334,14 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                     value={roleTitle}
                     onChange={e => setRoleTitle(e.target.value)}
                     placeholder="Supervisor GA / PIC"
-                    className="w-full h-11 px-3 bg-[var(--tl-low)] rounded-lg text-xs font-medium text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                    className="w-full min-w-0 h-11 px-3 bg-[var(--tl-low)] rounded-lg text-base sm:text-sm font-medium text-[var(--tl-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
                   />
                 </div>
               </div>
 
               {/* Touch Signature Canvas Area */}
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-[var(--tl-text-variant)]">
                     Goreskan tanda tangan pada bidang di bawah:
                   </span>
@@ -349,7 +349,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                     <button
                       type="button"
                       onClick={handleRequestClearSignature}
-                      className="text-[11px] font-semibold text-[var(--tl-error)] flex items-center gap-1 cursor-pointer"
+                      className="min-h-11 px-2 text-xs font-semibold text-[var(--tl-error)] flex items-center gap-1 shrink-0 cursor-pointer"
                     >
                       <RefreshCw size={13} /> Bersihkan
                     </button>
@@ -357,7 +357,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                 </div>
                 <div className="h-48 rounded-xl bg-white border border-[var(--tl-container)] shadow-inner relative overflow-hidden touch-none">
                   {!hasSignature && (
-                    <div className="absolute inset-0 flex items-center justify-center gap-1.5 text-slate-400 pointer-events-none text-xs font-medium">
+                    <div className="absolute inset-0 flex items-center justify-center gap-1.5 text-slate-600 pointer-events-none text-xs font-medium">
                       <PenTool size={15} />
                       <span>Tanda tangan di sini</span>
                     </div>
@@ -386,10 +386,10 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                 </button>
                 <button
                   type="submit"
-                  className="flex-[2] min-h-[48px] bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] font-semibold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md active:scale-[0.98] transition-transform cursor-pointer"
+                  className="flex-[2] min-w-0 px-2 min-h-[48px] bg-[var(--tl-primary)] hover:bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] font-semibold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md active:scale-[0.98] transition-transform cursor-pointer"
                 >
                   <span>Konfirmasi Tanda Tangan</span>
-                  <ArrowRight size={16} />
+                  <ArrowRight size={16} className="shrink-0" />
                 </button>
               </div>
             </motion.form>
@@ -401,7 +401,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
               exit={{ opacity: 0, x: 12 }}
               transition={{ duration: 0.16 }}
               onSubmit={handleFinalStrictSubmit}
-              className="overflow-y-auto p-5 space-y-4 pb-6"
+              className="overflow-y-auto p-4 sm:p-5 space-y-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]"
             >
               {/* Calm Privacy Assurance */}
               <div className="px-3.5 py-2.5 rounded-xl bg-[var(--tl-low)] flex items-center gap-2.5 text-xs text-[var(--tl-text-variant)]">
@@ -416,14 +416,14 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
               )}
 
               {/* Confidential Customer Feedback Box */}
-              <div className="bg-[var(--tl-low)] p-4 rounded-xl space-y-3">
+              <div className="bg-[var(--tl-low)] p-3 min-[375px]:p-4 rounded-xl space-y-3">
                 <span className="text-xs font-bold text-[var(--tl-text)]">Kepuasan Layanan</span>
                 <p className="text-xs text-[var(--tl-text-variant)] leading-relaxed">
                   Bagaimana kepuasan Anda terhadap layanan hari ini?
                 </p>
 
                 {/* Star Rating */}
-                <div className="flex items-center justify-center gap-2.5 py-1.5">
+                <div className="grid grid-cols-5 gap-1 sm:gap-2 py-1.5">
                   {[1, 2, 3, 4, 5].map(star => {
                     const filled = star <= rating;
                     return (
@@ -435,7 +435,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                           setRating(star);
                         }}
                         aria-label={`${star} bintang`} aria-pressed={star === rating} disabled={submitting}
-                        className="w-11 h-11 rounded-xl bg-[var(--tl-card)] flex items-center justify-center shadow-xs active:scale-90 transition-transform cursor-pointer"
+                        className="w-full min-w-0 min-h-11 rounded-xl bg-[var(--tl-card)] flex items-center justify-center shadow-xs active:scale-90 transition-transform cursor-pointer"
                       >
                         <Star
                           size={24}
@@ -450,13 +450,13 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                   })}
                 </div>
 
-                <p className="text-center text-xs font-bold text-[var(--tl-secondary)]">
+                <p role="status" className="text-center text-xs font-bold text-[var(--tl-secondary)]">
                   {RATING_LABELS[rating]}
                 </p>
               </div>
 
               {/* 4 Quick Positive Tags */}
-              <div className="flex flex-wrap justify-center gap-1.5">
+              <div className="grid grid-cols-2 gap-2">
                 {QUICK_REVIEW_TAGS.map(tag => {
                   const active = selectedTags.includes(tag);
                   return (
@@ -465,7 +465,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                       type="button"
                       onClick={() => toggleTag(tag)}
                       aria-pressed={active} disabled={submitting}
-                      className={`min-h-[38px] px-3 rounded-full text-xs font-semibold transition-all active:scale-[0.98] cursor-pointer ${
+                      className={`min-h-11 px-2 rounded-xl text-xs font-semibold transition-all active:scale-[0.98] cursor-pointer ${
                         active
                           ? 'bg-[var(--tl-primary-container)] text-[var(--tl-on-primary)] shadow-xs'
                           : 'bg-[var(--tl-container)] text-[var(--tl-text-variant)] hover:text-[var(--tl-text)]'
@@ -486,7 +486,7 @@ export const CustomerReviewFormModal: React.FC<CustomerReviewFormModalProps> = (
                 disabled={submitting}
                 aria-label="Masukan untuk manajemen (opsional)"
                 placeholder="Masukan untuk manajemen (opsional)"
-                className="w-full p-3 bg-[var(--tl-low)] rounded-xl text-xs text-[var(--tl-text)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
+                className="w-full p-3 bg-[var(--tl-low)] rounded-xl text-base sm:text-sm text-[var(--tl-text)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--tl-primary)]"
               />
 
               <button

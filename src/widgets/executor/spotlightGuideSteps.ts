@@ -1,3 +1,5 @@
+import { VOICE_TO_TEXT_ENABLED } from './voiceFeatureFlag';
+
 export type GuidePageId =
   | 'home'
   | 'jobs'
@@ -191,7 +193,7 @@ export const WORKSHEET_GUIDE_STEPS: SpotlightStep[] = [
     target: 'worksheet-gps',
     title: 'Lokasi Pekerjaan',
     description:
-      'Tekan Simpan Lokasi Saat Ini untuk mencatat koordinat pekerjaan.',
+      'Tekan Baca GPS untuk Pratinjau untuk melihat koordinat. Bukti lokasi disimpan saat check-in dan check-out.',
   },
   {
     id: 'worksheet-findings',
@@ -207,9 +209,10 @@ export const WORKSHEET_GUIDE_STEPS: SpotlightStep[] = [
     page: 'worksheet',
     sectionLabel: 'Form Laporan',
     target: 'worksheet-voice',
-    title: 'Dikte Suara',
-    description:
-      'Tahan tombol saat bicara, lalu lepas untuk memproses teks. Periksa hasilnya sebelum menyimpan.',
+    title: VOICE_TO_TEXT_ENABLED ? 'Dikte Suara' : 'Catatan dan Saran',
+    description: VOICE_TO_TEXT_ENABLED
+      ? 'Tahan tombol saat bicara, lalu lepas untuk memproses teks. Periksa hasilnya sebelum menyimpan.'
+      : 'Tulis temuan lapangan dan saran untuk pelanggan. Periksa catatan sebelum menyimpan.',
   },
   {
     id: 'worksheet-sign',

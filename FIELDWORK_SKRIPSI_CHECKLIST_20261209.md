@@ -3,7 +3,7 @@
 **Tanggal:** 9 Desember 2026 (WIB)  
 **Lingkup utama:** aplikasi Fieldwork (Admin dan Teknisi), Haversine, penugasan dan laporan kerja. Guci-App tetap menjadi aplikasi terpisah; dampak data bersama tetap diperhitungkan.  
 **Environment:** pengguna menyatakan database dipakai bersama Guci-App operasional dan saat ini masih berisi data dummy. Identitas project dan perubahan sejak jawaban itu belum diverifikasi secara independen.  
-**Status keseluruhan (15 Desember 2026, RUN-S2):** RUN-S fixes dipertahankan; Push-to-Speak diterapkan pada kedua formulir teknisi. Lint/build PASS; thesis 263/263, all 391 PASS/7 SKIP/0 FAIL. Deployment RUN-S2, RUN-R SQL VERIFY, UAT GPS/camera/mic/PIC, direct access dan ERP compatibility masih pending. NO-GO data riil.
+**Status keseluruhan (15 Desember 2026, RUN-T):** Kandidat dari RUN-S2: VTT nonaktif default, galeri progress, foto slot/metadata guard patch, UI/UX dan assignment display. Lint/build PASS; thesis 274/274, all 402 PASS/7 SKIP/0 FAIL. Staging masih menunjukkan UI lama; SQL photo PREVIEW/APPLY/VERIFY, deployment RUN-T, RUN-R VERIFY, E2E perangkat, RLS dan ERP compatibility belum lulus. NO-GO data riil.
 
 `[x]` berarti tindakan pada baris dijalankan; lihat status terpisah. `[ ]` berarti belum dijalankan atau belum tuntas.
 
@@ -590,3 +590,20 @@ Laporan: FIELDWORK_RUN_S_IMPLEMENTATION_REPORT_20261215.md. Matriks: FIELDWORK_R
 - [ ] S2-04 UAT langsung mobile: hold/release/drag-out, permission delay, background, multi-touch, intentional repetition/ASR acoustic accuracy, manual draft, network, keyboard.
 - [ ] S2-05 Deploy RUN-S2 dan retest alur RUN-S end-to-end; RUN-R verification tetap diperlukan. Tidak ada SQL baru.
 Laporan: FIELDWORK_RUN_S2_PUSH_TO_SPEAK_20261215.md. Paket pengganti RUN-S: FIELDWORK_KANDIDAT_RUN_S2_PUSH_TO_SPEAK_20261215.zip.
+
+ 
+## RUN-20261215-T — Checklist v36 (VTT flag, galeri, UI/UX, QA)
+**Status: FIXED LOCAL / SQL DAN STAGING RETEST PENDING.**
+- [x] T-01 Baseline ZIP RUN-S2 dan checklist v35 diidentifikasi dan dibaca.
+- [x] T-02 Teknisi: sesi, worksheet, validasi inspeksi, tab hari ini/kemarin/arsip/semua, history, profil dan logout PASS UI; self-claim empty state PASS. Arsip positif dan klaim transaksi belum.
+- [x] T-03 Admin login PASS; KPI 11 READY/1 WORKING/1 selesai/0 review; Selesai drilldown 1, notifikasi satu; detail foto/client signature; ekspor UI saja. PDF/XLSX/CSV/ZIP binary belum diuji RUN-T.
+- [x] T-04 Admin pelanggan/garansi/kontrol, roster role 2 Admin+3 Teknisi, peta, pengaturan risiko/template PASS UI sampel. Mutasi dan persistence NOT RUN.
+- [x] T-05 FAIL-LIVE copy lama, VTT, WO/feedback; FIXED LOCAL flag VITE_FIELDWORK_VTT_ENABLED default false, source tetap, dua form manual, guide neutral. [ ] Retest kandidat.
+- [x] T-06 FIXED LOCAL Kamera/Galeri progress, JPEG PNG WebP max 20MB/48MP, watermark waktu/lokasi unggah, preview dan PDF/ZIP label. Presensi tidak mendapat opsi galeri eksplisit. [ ] UAT perangkat.
+- [x] T-07 BUG BARU: client + RUN-K guard mengubah null Proses menjadi BEFORE dan membuang metadata galeri. Client fixed; SQL patch prepared, static fingerprint roundtrip PASS. [ ] PREVIEW/APPLY/VERIFY staging yang benar dan test slot/server concurrency. Tidak ubah data legacy atau RLS.
+- [x] T-08 FIXED LOCAL layout worksheet, PIC/CTA/rating, KPI dashboard, label dan read-only assignment fallback. [ ] Visual mobile/dark/keyboard live.
+- [x] T-09 Cross review suite privacy, attendance, checkout, debug redaction; bukan bukti direct RLS. [ ] RUN-R VERIFY + dua tenant/role/team/direct REST/Storage.
+- [x] T-10 Lint exit0, thesis 274/274, all 402 PASS/7 SKIP/0 FAIL, build exit0 dengan 3 warning existing.
+- [ ] T-11 Deploy RUN-T, env OFF, cek fingerprint UI/versi, test keseluruhan Admin/Teknisi termasuk GPS fisik, pin sementara, luar radius, checkout, rating, dua tanda tangan, retry/offline, review, arsip, export dan import besar.
+- [ ] T-12 Shared DB compatibility dan go-live signoff; ERP/DIPMS source tidak disentuh. Photo SQL hanya staging; REVERT bersyarat tidak menghapus baris foto.
+Laporan: FIELDWORK_RUN_T_QA_BLUEPRINT_20261215.md dan FIELDWORK_RUN_T_QA_MATRIX_20261215.md. Paket: FIELDWORK_KANDIDAT_RUN_T_GALLERY_VTT_UI_20261215.zip. SQL: FIELDWORK_RUN_T_PHOTO_PREVIEW/APPLY/VERIFY/REVERT_20261215.sql. Semua status lama dipertahankan.

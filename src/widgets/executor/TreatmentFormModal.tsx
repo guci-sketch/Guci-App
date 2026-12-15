@@ -12,7 +12,7 @@ import {
   parsePestFindingsFromNotes,
   serializePestFindingsToNotes,
 } from '@/shared/lib/permenkesRecapEngine';
-import { VoiceDictationButton } from './VoiceDictationButton';
+import { ReportNotesVoiceControl } from './ReportNotesVoiceControl';
 
 interface TreatmentFormModalProps {
   serviceType: ServiceType;
@@ -542,7 +542,7 @@ export const TreatmentFormModal: React.FC<TreatmentFormModalProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              <VoiceDictationButton
+              <ReportNotesVoiceControl
                 value={technicianNotes}
                 onChange={setTechnicianNotes}
                 onActivityChange={handleDictationActivity}

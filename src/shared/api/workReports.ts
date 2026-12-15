@@ -1,3 +1,4 @@
+import { progressPhotoSourceMetadata, validateProgressPhotoSlot, type ProgressPhotoSource } from '@/shared/utils/galleryPhoto';
 import { reportFailure, debugStep } from '@/shared/utils/fieldworkDiagnostics';
 import { loadScopedPicFeedback } from './picFeedbackAccess';
 import { supabase, createActorSupabaseClient } from '@/shared/lib/supabase';
@@ -36,6 +37,7 @@ export interface EvidencePayload {
   accuracy: number;
   notes?: string;
   photoTag?: PhotoTag;
+  photoSource?: ProgressPhotoSource;
   customerName?: string;
   customerPhone?: string;
   customerFeedback?: string;
@@ -381,6 +383,7 @@ export async function ensureWorkReportForProject(projectId: string): Promise<Wor
 }
 
 async function attendance(reportId: string, action: AttendanceAction, evidence: EvidencePayload): Promise<WorkReport> {
+  if (evidence.photoSource === 'GALLERY') throw new Error('Presensi memerlukan foto baru dari kamera.');
   requireOnlineEvidence(evidence);
   const actor = await getActor();
   if (actor.user.role !== 'TEKNISI_LAPANGAN') throw new Error('Hanya teknisi yang dapat melakukan presensi.');
@@ -405,6 +408,8 @@ export async function addProgressPhoto(reportId: string, evidence: EvidencePaylo
   if (current.photos.filter(p => p.photoType === 'PROGRESS').length >= MAX_PROGRESS_PHOTOS_PER_REPORT) {
     throw new Error('Batas foto progres telah tercapai.');
   }
+  if (current.photos.length >= MAX_PHOTOS_PER_REPORT) throw new Error('Batas foto laporan telah tercapai.');
+  const photoTag = validateProgressPhotoSlot(current.photos.filter(p => p.photoType === 'PROGRESS').map(p => p.photoTag ?? null), evidence.photoTag);
   const reference = current.photos.find(photo => photo.photoType === 'CHECK_IN')?.metadata as Record<string, unknown> | undefined;
   const hasCapturedReference = isUsableLocation(reference?.referenceLat, reference?.referenceLon, 1);
   const provisional = current.riskEvents.some(e => e.eventType === 'PROVISIONAL_PIN') || reference?.anchorProvisional === true ||
@@ -422,7 +427,7 @@ export async function addProgressPhoto(reportId: string, evidence: EvidencePaylo
   const { error, data } = await actor.client.from('documentation_photos').insert({
     work_report_id: reportId,
     photo_type: 'PROGRESS',
-    photo_tag: evidence.photoTag ?? 'BEFORE',
+    photo_tag: photoTag,
     storage_path: dataUrl,
     latitude: evidence.latitude,
     longitude: evidence.longitude,
@@ -430,7 +435,7 @@ export async function addProgressPhoto(reportId: string, evidence: EvidencePaylo
     distance_to_project: dist,
     is_within_radius: valid,
     captured_at: new Date().toISOString(),
-    metadata: { projectName: current.projectName, executorName: actor.user.name, caption: evidence.notes ?? null, provisional },
+    metadata: { projectName: current.projectName, executorName: actor.user.name, caption: evidence.notes ?? null, provisional, ...progressPhotoSourceMetadata(evidence.photoSource) },
   }).select('id').maybeSingle();
   actor.ensureActor();
   if (error || !data?.id) throw new Error(error?.message || 'Foto progres belum terkonfirmasi. Muat ulang laporan.');
